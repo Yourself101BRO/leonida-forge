@@ -150,9 +150,6 @@ fn the_diagnostic_group_keeps_the_needed_tools() {
     let help = stdout(&output);
     assert!(help.contains("archive"));
     assert!(help.contains("names"));
-    // An installation-wide scan is research tooling, not part of the public
-    // archive interface, so it lives here.
-    assert!(help.contains("discovery"));
 
     let output = lforge(&["debug", "archive", "--help"]);
     assert!(output.status.success());

@@ -55,7 +55,7 @@ fn the_retained_diagnostics_are_registered() {
     }
 
     let debug = String::from_utf8(lforge(&["debug", "--help"]).stdout).unwrap();
-    for command in ["archive", "names", "discovery"] {
+    for command in ["archive", "names"] {
         assert!(
             debug.contains(&format!("\n  {command} ")),
             "the diagnostic group does not list {command}: {debug}"

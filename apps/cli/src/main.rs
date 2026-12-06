@@ -2,7 +2,6 @@ mod archive;
 mod census;
 mod context;
 mod debug;
-mod discovery;
 mod inspect;
 mod metadata_names;
 mod names;
@@ -108,33 +107,6 @@ impl CliError {
     }
 }
 
-/// Ignores Ctrl+C and Ctrl+Break.
-///
-/// A long discovery scan is started detached and left alone. A console event
-/// aimed at the console it happens to share with a terminal kills it in the
-/// middle of a write, which is how several runs ended with no error at all.
-#[cfg(windows)]
-fn ignore_console_interrupts() {
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn SetConsoleCtrlHandler(
-            handler: Option<unsafe extern "system" fn(u32) -> i32>,
-            add: i32,
-        ) -> i32;
-    }
-
-    unsafe extern "system" fn swallow(_event: u32) -> i32 {
-        1
-    }
-
-    unsafe {
-        SetConsoleCtrlHandler(Some(swallow), 1);
-    }
-}
-
-#[cfg(not(windows))]
-fn ignore_console_interrupts() {}
-
 impl From<String> for CliError {
     fn from(message: String) -> Self {
         CliError::failure(message)
@@ -148,7 +120,6 @@ impl From<&str> for CliError {
 }
 
 fn main() -> ExitCode {
-    ignore_console_interrupts();
     // The argument parser needs more stack than Windows gives the main thread
     // once the command tree is built. Run the interface on a thread with a
     // known stack instead of depending on what the linker picks.
