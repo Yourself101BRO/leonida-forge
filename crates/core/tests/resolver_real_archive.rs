@@ -169,6 +169,7 @@ fn a_real_archive_matches_the_merged_resolver() {
             name: name.text.clone().into(),
             uses: Use::FILENAME,
             declared: None,
+            context: None,
         });
         taken += 1;
         if taken >= 400 {
@@ -180,6 +181,7 @@ fn a_real_archive_matches_the_merged_resolver() {
             name: format!("not/in/the/archive/{number}.rpf").into(),
             uses: Use::FILENAME,
             declared: None,
+            context: None,
         });
     }
     assert!(local.entries().len() > 400);

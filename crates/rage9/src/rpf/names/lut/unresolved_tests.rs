@@ -8,7 +8,7 @@ fn an_empty_text_column_is_an_unresolved_key() {
     let unresolved = Key::Hash64(0x000C_6F4F_u64);
     let table = Lut::stems(Class::Hash64, [(unresolved, String::new(), Use::UNKNOWN)]).unwrap();
     let text = table.to_text();
-    assert!(text.starts_with("# leonida-forge-lut: 6\n"), "{text}");
+    assert!(text.starts_with("# leonida-forge-lut: 7\n"), "{text}");
     // Both trailing columns stay, so the line has three fields and two are
     // empty.
     assert!(

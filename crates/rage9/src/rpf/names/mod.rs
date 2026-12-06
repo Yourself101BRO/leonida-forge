@@ -19,6 +19,7 @@ use super::metadata::{Entry, Error, Metadata};
 
 pub mod builtin;
 pub mod builtin_format;
+pub mod context;
 pub mod extract;
 pub mod harvest;
 pub mod index;
@@ -36,6 +37,7 @@ mod verify;
 mod streaming_tests;
 
 pub use builtin::Builtin;
+pub use context::{ContextKind, NameContext};
 pub use extract::{
     Extracted, HashCandidate, Kind as ExtractKind, Origin, Scanner, detect, extract, hash_literal,
 };
@@ -47,8 +49,8 @@ pub use index::{HashIndex, Occurrence};
 pub use keys::{Class, Key, fold, hash64, joaat};
 pub use lut::{Lut, LutEntry, LutError, LutString, is_lut};
 pub use resolve::{
-    CandidateOutcome, CandidateResult, CandidateSource, Name, Namespace, Resolution, ResolutionSet,
-    Resolver, RowNames,
+    CandidateOutcome, CandidateResult, CandidateSource, ContextualEntry, Name, Namespace,
+    Resolution, ResolutionSet, Resolver, RowNames,
 };
 pub use table::{IndexedTable, StringTable, TableEntry};
 pub use uses::Use;

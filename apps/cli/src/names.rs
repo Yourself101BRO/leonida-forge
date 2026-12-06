@@ -1768,7 +1768,7 @@ fn audit_one(file: &str, lut: &Lut) -> LutAudit {
         if uses.is_unknown() {
             *audit.by_use.entry("unknown").or_default() += 1;
         }
-        let normalized = lforge_rage9::rpf::names::table::normalized(text);
+        let normalized = lforge_rage9::rpf::names::table::normalized_for(lut.namespace(), text);
         by_key
             .entry((key.class(), key.value()))
             .or_default()

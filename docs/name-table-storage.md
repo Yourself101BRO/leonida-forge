@@ -73,6 +73,22 @@ and delegate to the same readers. `NameIndex` keeps its `u32` text offsets and
 lengths; a component that cannot be represented is rejected explicitly rather
 than wrapped.
 
+## Native contexts
+
+Version 7 LUT records may carry a fourth field, `structure:0x12345678` or
+`enumeration:0x87654321`. The value is eight uppercase hexadecimal digits
+(lowercase is accepted and written back uppercase). An absent fourth field is
+the global scope; an unresolved key has no context.
+
+A context is the metadata identifier hash of the owning structure or
+enumeration, not a row, path or discovery position. The parser refuses a prefix
+it does not know, a short or long value, or a context on a record with no text.
+The table keys `(hash, context)` and a lookup with `None` never selects a
+scoped record. `NameIndex`, `Catalog` and the archive resolver keep the same
+separation; a known context is tried before the global record. The generated
+binary artifact remains version 1 and carries no context, because the
+production tables are global; a v7 text table loaded locally keeps its contexts.
+
 ## Generation and invalidation
 
 `crates/rage9/build.rs` compiles the real parser modules (`keys.rs`, `uses.rs`,

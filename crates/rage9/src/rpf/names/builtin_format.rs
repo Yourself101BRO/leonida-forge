@@ -182,6 +182,7 @@ pub(crate) fn encode(sources: &[(Class, &Lut)]) -> Vec<u8> {
                 name: entry.name.clone().into(),
                 uses: entry.uses,
                 declared: Some(entry.hash),
+                context: None,
             });
             verified += usize::from(entry.verified);
             added += usize::from(kept);
@@ -202,6 +203,7 @@ pub(crate) fn encode(sources: &[(Class, &Lut)]) -> Vec<u8> {
                 name: string.text.clone().into(),
                 uses: string.uses,
                 declared: Some(string.hash),
+                context: None,
             });
             verified += usize::from(string.verified);
             added += usize::from(kept);
@@ -394,6 +396,7 @@ pub(crate) fn decode_table(data: &'static [u8]) -> Result<Decoded, FormatError> 
             name: std::borrow::Cow::Borrowed(name),
             uses: record.uses,
             declared: Some(record.key),
+            context: None,
         });
     }
     debug_assert_eq!(
@@ -436,6 +439,7 @@ pub(crate) fn decode_source(data: &'static [u8], file_index: usize) -> Result<Lu
             hash: record.key,
             name: view.name(&record, pool)?.to_string(),
             uses: record.uses,
+            context: None,
             verified: record.flags & VERIFIED != 0,
         });
     }
@@ -446,6 +450,7 @@ pub(crate) fn decode_source(data: &'static [u8], file_index: usize) -> Result<Lu
             hash: record.key,
             text: view.name(&record, pool)?.to_string(),
             uses: record.uses,
+            context: None,
             verified: record.flags & VERIFIED != 0,
         });
     }

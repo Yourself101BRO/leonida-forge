@@ -16,6 +16,7 @@
 
 use std::collections::HashMap;
 
+use super::context::NameContext;
 use super::table::{IndexedTable, StringTable, TableEntry, normalized};
 use super::uses::Use;
 use super::verify::verifies;
@@ -67,8 +68,17 @@ pub struct Name {
     /// over a matching declared mapping with the same text.
     pub declared: bool,
     pub algorithm: Class,
+    /// The native owner the record names, when it has one.
+    pub context: Option<NameContext>,
     /// Whether hashing the normalized name reproduces the stored key.
     pub verified: bool,
+}
+
+/// One row and the native owner context its caller knows.
+#[derive(Debug, Clone, Copy)]
+pub struct ContextualEntry<'a> {
+    pub entry: &'a Entry,
+    pub context: Option<NameContext>,
 }
 
 /// The resolution of one row.
@@ -217,6 +227,7 @@ struct RowKey {
     type_id: Option<u8>,
     hash: Option<u64>,
     key: Option<u32>,
+    context: Option<NameContext>,
 }
 
 /// One entry the lookup examines, and where it lives.
@@ -227,6 +238,7 @@ struct CandidateEntry<'a> {
     /// The entry's uses combined with those of a built-in entry for the same
     /// name and key, which the merged table would have folded into it.
     uses: Use,
+    context: Option<NameContext>,
 }
 
 impl<'a> Resolver<'a> {
@@ -270,12 +282,27 @@ impl<'a> Resolver<'a> {
     }
 
     pub fn resolve(&self, entries: &[Entry]) -> ResolutionSet {
+        let contextual: Vec<ContextualEntry<'_>> = entries
+            .iter()
+            .map(|entry| ContextualEntry {
+                entry,
+                context: None,
+            })
+            .collect();
+        self.resolve_contextual(&contextual)
+    }
+
+    /// Resolves rows with the native owner context their caller established.
+    /// A `None` context is a context-free lookup: it never selects a scoped
+    /// record.
+    pub fn resolve_contextual(&self, entries: &[ContextualEntry<'_>]) -> ResolutionSet {
         let mut rows: Vec<RowNames> = Vec::with_capacity(entries.len());
         let mut keys: Vec<RowKey> = Vec::with_capacity(entries.len());
         let mut index: HashMap<(Class, u64), Vec<usize>> = HashMap::new();
         let mut position_by_row: HashMap<u32, usize> = HashMap::new();
         let mut unusable_rows = 0;
-        for entry in entries {
+        for input in entries {
+            let entry = input.entry;
             let mut unusable = false;
             let hash = match &entry.name_hash {
                 Ok(value) => *value,
@@ -313,6 +340,7 @@ impl<'a> Resolver<'a> {
                 type_id: entry.type_id(),
                 hash,
                 key,
+                context: input.context,
             });
             rows.push(RowNames {
                 row: entry.row,
@@ -322,51 +350,73 @@ impl<'a> Resolver<'a> {
             });
         }
 
-        let mut found: Vec<Vec<Name>> = vec![Vec::new(); entries.len()];
+        let mut exact_concrete: Vec<Vec<Name>> = vec![Vec::new(); entries.len()];
+        let mut global_concrete: Vec<Vec<Name>> = vec![Vec::new(); entries.len()];
+        let mut exact_unknown: Vec<Vec<Name>> = vec![Vec::new(); entries.len()];
+        let mut global_unknown: Vec<Vec<Name>> = vec![Vec::new(); entries.len()];
         let candidates = self.candidate_entries(&keys);
         let mut candidate_results = Vec::with_capacity(candidates.len());
-        // A name that states the use this lookup needs wins. A name that states
-        // no use is tried only for a row nothing else named, so a table written
-        // before records carried a use still resolves, and it never displaces a
-        // name that is known to be a file name.
-        for fallback in [false, true] {
-            for candidate in &candidates {
-                let entry = candidate.entry;
-                let eligible = if fallback {
-                    candidate.uses.is_unknown()
-                } else {
-                    candidate.uses.includes(Use::FILENAME)
-                };
-                if !eligible {
-                    continue;
-                }
-                let (outcome, name, verified) = match entry.declared {
-                    None => self.path_candidate(entry.name.as_bytes(), &keys, &index),
-                    Some(key) => self.user_mapping(&entry.name, key, &keys, &index),
-                };
-                if let CandidateOutcome::Matched(rows) = &outcome
-                    && let Some(name) = name
-                {
-                    for row in rows {
-                        if let Some(&position) = position_by_row.get(row) {
-                            if fallback && !found[position].is_empty() {
-                                continue;
-                            }
-                            add_name(&mut found[position], name.clone());
-                        }
+        for candidate in &candidates {
+            let entry = candidate.entry;
+            let (outcome, name, verified) = match entry.declared {
+                None => self.path_candidate(entry.name.as_bytes(), &keys, &index),
+                Some(key) => self.user_mapping(&entry.name, key, &keys, &index),
+            };
+            let name = name.map(|mut name| {
+                name.context = candidate.context;
+                name
+            });
+            let concrete = candidate.uses.includes(Use::FILENAME);
+            let unknown = candidate.uses.is_unknown();
+            if !concrete && !unknown {
+                continue;
+            }
+            if let CandidateOutcome::Matched(rows) = &outcome
+                && let Some(name) = name
+                && (concrete || unknown)
+            {
+                for row in rows {
+                    let Some(&position) = position_by_row.get(row) else {
+                        continue;
+                    };
+                    let exact = keys[position].context.is_some()
+                        && keys[position].context == candidate.context;
+                    let global = candidate.context.is_none();
+                    let slot = match (concrete, unknown, exact, global) {
+                        (true, _, true, _) => Some(&mut exact_concrete[position]),
+                        (true, _, _, true) => Some(&mut global_concrete[position]),
+                        (false, true, true, _) => Some(&mut exact_unknown[position]),
+                        (false, true, _, true) => Some(&mut global_unknown[position]),
+                        _ => None,
+                    };
+                    if let Some(slot) = slot {
+                        add_name(slot, name.clone());
                     }
                 }
-                candidate_results.push(CandidateResult {
-                    source: candidate.source,
-                    index: candidate.position,
-                    name: entry.name.as_ref().to_string(),
-                    verified,
-                    outcome,
-                });
             }
+            candidate_results.push(CandidateResult {
+                source: candidate.source,
+                index: candidate.position,
+                name: entry.name.as_ref().to_string(),
+                verified,
+                outcome,
+            });
         }
 
-        for (position, names) in found.into_iter().enumerate() {
+        for position in 0..entries.len() {
+            // Exact supported context first, then a globally unambiguous
+            // mapping, then the unknown role fallback. A conflict in the
+            // requested context stops the fallback: it is not overridden by a
+            // global record or by an unclassified one.
+            let names = if !exact_concrete[position].is_empty() {
+                std::mem::take(&mut exact_concrete[position])
+            } else if !global_concrete[position].is_empty() {
+                std::mem::take(&mut global_concrete[position])
+            } else if !exact_unknown[position].is_empty() {
+                std::mem::take(&mut exact_unknown[position])
+            } else {
+                std::mem::take(&mut global_unknown[position])
+            };
             rows[position].namespace = namespace(&keys[position], &names, self.types);
             rows[position].resolution = classify(names);
         }
@@ -398,6 +448,7 @@ impl<'a> Resolver<'a> {
                     position,
                     entry,
                     uses,
+                    context: entry.context,
                 });
             }
         }
@@ -419,8 +470,14 @@ impl<'a> Resolver<'a> {
         let local = self.local;
         for position in positions {
             let entry = &table[position as usize];
-            // A local entry with this name and key already carries both uses.
-            if local.is_some_and(|local| local.position(&entry.name, entry.declared).is_some()) {
+            // A local entry with this name, key and context already carries
+            // both uses. A scoped local entry does not stand in for the same
+            // name in the global table.
+            if local.is_some_and(|local| {
+                local
+                    .position_in_context(&entry.name, entry.declared, entry.context)
+                    .is_some()
+            }) {
                 continue;
             }
             candidates.push(CandidateEntry {
@@ -428,6 +485,7 @@ impl<'a> Resolver<'a> {
                 position: position as usize,
                 entry,
                 uses: entry.uses,
+                context: entry.context,
             });
         }
         candidates
@@ -446,7 +504,7 @@ impl<'a> Resolver<'a> {
         positions
             .iter()
             .map(|&number| &table[number as usize])
-            .find(|candidate| candidate.name == entry.name)
+            .find(|candidate| candidate.name == entry.name && candidate.context == entry.context)
     }
 
     fn path_candidate(
@@ -476,6 +534,7 @@ impl<'a> Resolver<'a> {
             text: String::from_utf8_lossy(name).into_owned(),
             declared: false,
             algorithm: class,
+            context: None,
             verified: true,
         });
         (outcome(rows), name, true)
@@ -517,6 +576,7 @@ impl<'a> Resolver<'a> {
             text: name.to_string(),
             declared: true,
             algorithm: class,
+            context: None,
             verified,
         });
         (outcome(rows), name, verified)
@@ -588,5 +648,8 @@ fn namespace(row: &RowKey, names: &[Name], types: &Types) -> Namespace {
     }
 }
 
+#[cfg(test)]
+#[path = "resolve/context_tests.rs"]
+mod context_tests;
 #[cfg(test)]
 mod tests;

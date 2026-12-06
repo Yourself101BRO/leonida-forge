@@ -57,7 +57,7 @@ fn the_sample_source_rebuilds_the_parsed_lut() {
     assert_eq!(lut.strings().len(), 2);
     assert_eq!(lut.unnamed().len(), 1);
     assert!(lut.is_stems());
-    assert!(lut.to_text().contains("# leonida-forge-lut: 6"));
+    assert!(lut.to_text().contains("# leonida-forge-lut: 7"));
 }
 
 #[test]
@@ -202,11 +202,13 @@ fn duplicate_records_do_not_fail_the_merge() {
         name: "alpha".into(),
         uses: Use::FILENAME,
         declared: Some(key),
+        context: None,
     }));
     assert!(!table.add(TableEntry {
         name: "alpha".into(),
         uses: Use::TEXT,
         declared: Some(key),
+        context: None,
     }));
     assert!(verify_merge(table.entries().len(), 1).is_ok());
 }

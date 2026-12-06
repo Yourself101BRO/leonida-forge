@@ -75,6 +75,7 @@ fn resolves_a_unique_candidate_path() {
             declared: false,
             algorithm: Class::Hash64,
             verified: true,
+            context: None,
         }])
     );
     assert_eq!(row.namespace, Namespace::Hash64);
@@ -210,6 +211,7 @@ fn one_spelling_from_two_sources_is_kept_once() {
             declared: false,
             algorithm: Class::Hash64,
             verified: true,
+            context: None,
         }])
     );
 }
@@ -256,6 +258,7 @@ fn a_stored_value_is_not_taken_for_a_file_name() {
             declared: true,
             algorithm: Class::Hash64,
             verified: true,
+            context: None,
         }])
     );
     assert_eq!(
@@ -282,11 +285,13 @@ fn an_unclassified_record_names_only_what_nothing_else_names() {
         name: "unclassified".into(),
         uses: Use::UNKNOWN,
         declared: Some(Key::Hash64(hash)),
+        context: None,
     });
     table.add(TableEntry {
         name: "a/b".into(),
         uses: Use::FILENAME,
         declared: Some(Key::Hash64(hash)),
+        context: None,
     });
     // The other key is named only by an unclassified record, which the fallback
     // pass still applies.
@@ -294,6 +299,7 @@ fn an_unclassified_record_names_only_what_nothing_else_names() {
         name: "other".into(),
         uses: Use::UNKNOWN,
         declared: Some(Key::Hash64(other)),
+        context: None,
     });
     let resolved = resolve(&table, &entries);
     assert_eq!(
@@ -608,17 +614,20 @@ fn a_built_in_duplicate_only_contributes_its_uses() {
         name: "unclassified".into(),
         uses: Use::UNKNOWN,
         declared: Some(Key::Hash64(hash)),
+        context: None,
     });
     let mut builtin = StringTable::default();
     builtin.add(TableEntry {
         name: "unclassified".into(),
         uses: Use::FILENAME,
         declared: Some(Key::Hash64(hash)),
+        context: None,
     });
     builtin.add(TableEntry {
         name: "winner".into(),
         uses: Use::FILENAME,
         declared: Some(Key::Hash64(hash)),
+        context: None,
     });
     let entries = [entry(0, Some(0), Some(hash), None)];
 
@@ -667,17 +676,20 @@ fn layered_work_does_not_scale_with_the_builtin_table() {
             name: format!("unrelated/{number}.rpf").into(),
             uses: Use::FILENAME,
             declared: Some(Key::Hash64(number.wrapping_mul(2))),
+            context: None,
         });
     }
     builtin.add(TableEntry {
         name: "present".into(),
         uses: Use::FILENAME,
         declared: Some(Key::Hash64(hash)),
+        context: None,
     });
     builtin.add(TableEntry {
         name: "present.too".into(),
         uses: Use::FILENAME,
         declared: Some(Key::Hash64(hash)),
+        context: None,
     });
     let local = parse("local.rpf\nmissing.rpf\n");
     let entries = [entry(0, Some(0), Some(hash), None)];

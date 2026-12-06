@@ -386,6 +386,7 @@ fn a_resolved_name_is_an_attribute_beside_the_hash() {
         name: "fRainbow".into(),
         uses: lforge_rage9::rpf::names::Use::IDENTIFIER,
         declared: None,
+        context: None,
     });
     let names = Catalog::from_table(&table);
     let hash = lforge_rage9::schema::identifier_hash(b"fRainbow");

@@ -24,16 +24,19 @@ fn parses_candidate_paths_and_mappings() {
                 name: "packs/inner.rpf".into(),
                 uses: Use::FILENAME,
                 declared: None,
+                context: None,
             },
             TableEntry {
                 name: "Sub/Dir/Item.Name".into(),
                 uses: Use::FILENAME,
                 declared: Some(Key::Hash64(0x3FC6_02FC_F22D_7472)),
+                context: None,
             },
             TableEntry {
                 name: "readme.txt".into(),
                 uses: Use::FILENAME,
                 declared: Some(Key::Key32(0xB707_6B62)),
+                context: None,
             },
         ]
     );
@@ -206,4 +209,33 @@ fn a_mutated_table_is_indexed_again_explicitly() {
     assert_eq!(rebuilt.matching(Key::Hash64(7)), [0]);
     assert_eq!(rebuilt.matching(Key::Hash64(8)), [1]);
     assert_eq!(rebuilt.matching(Key::Hash64(9)), [2]);
+}
+
+#[test]
+fn a_lookup_asks_for_the_role_its_context_needs() {
+    let key = Key::Hash64(0x0000_0000_0000_0007);
+    let mut table = StringTable::default();
+    for (name, uses) in [
+        ("a/b", Use::FILENAME),
+        ("a stored value", Use::TEXT),
+        ("fMass", Use::IDENTIFIER),
+        ("no role", Use::UNKNOWN),
+    ] {
+        table.add(TableEntry {
+            name: name.into(),
+            uses,
+            declared: Some(key),
+            context: None,
+        });
+    }
+    let names = |requested| {
+        table
+            .matching_use(key, requested)
+            .map(|entry| entry.name.as_ref())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(Use::FILENAME), ["a/b"]);
+    assert_eq!(names(Use::TEXT), ["a stored value"]);
+    assert_eq!(names(Use::IDENTIFIER), ["fMass"]);
+    assert_eq!(names(Use::UNKNOWN), ["no role"]);
 }

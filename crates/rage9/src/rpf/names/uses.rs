@@ -71,6 +71,12 @@ impl Use {
         Use(self.0 | other.0)
     }
 
+    /// The uses both records state. An empty result means the two records
+    /// describe different roles and may share a hash and context.
+    pub fn intersection(self, other: Use) -> Use {
+        Use(self.0 & other.0)
+    }
+
     /// The uses this set holds, in canonical order.
     pub fn words(self) -> Vec<&'static str> {
         WORDS

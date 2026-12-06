@@ -24,9 +24,12 @@
 //! [`Origin::Text`] covers both and the distinction is not preserved.
 
 use std::collections::HashSet;
+
+use crate::rpf::names::NameContext;
 use std::sync::atomic::AtomicBool;
 
 use super::table::is_checked_name;
+use super::uses::Use;
 use super::{Class, Key, Limits};
 
 /// The largest document this module parses structurally. A larger payload is
@@ -120,12 +123,50 @@ impl Origin {
             Origin::Binary => "binary",
         }
     }
+
+    /// The role a syntactic position establishes.
+    ///
+    /// The position is what the document itself declares: a tag, attribute or
+    /// property name names a schema item, while a text node or value is stored
+    /// data. A byte run that no parser placed establishes nothing. The role is
+    /// never taken from the text's shape, its hash namespace or a later match.
+    pub fn uses(self) -> Use {
+        match self {
+            Origin::Element | Origin::AttributeName | Origin::PropertyName | Origin::Field => {
+                Use::IDENTIFIER
+            }
+            Origin::AttributeValue | Origin::Text | Origin::Value => Use::TEXT,
+            Origin::Binary => Use::UNKNOWN,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Candidate {
     pub text: String,
     pub origin: Origin,
+    /// What the position the text was read from establishes. A value is
+    /// [`Use::TEXT`] because the document stores it as a value; a name is
+    /// [`Use::IDENTIFIER`] because the document uses it to name a schema item;
+    /// a byte run no parser placed is [`Use::UNKNOWN`] because nothing about
+    /// its function is established.
+    pub uses: Use,
+    /// The native owner a structural parser established. `None` is the
+    /// context-free fallback for a position that does not state one.
+    pub context: Option<NameContext>,
+}
+
+impl Candidate {
+    /// A candidate from a position whose role the caller establishes itself,
+    /// such as the name of a ZIP entry.
+    pub fn with_use(text: impl Into<String>, origin: Origin, uses: Use) -> Self {
+        Self {
+            text: text.into(),
+            origin,
+            uses,
+            context: None,
+        }
+    }
 }
 
 /// A value the scanner identifies as a key.
@@ -440,6 +481,10 @@ impl Scanner {
         self.out.push(Candidate {
             text: text.to_string(),
             origin: Origin::Binary,
+            // A run of bytes no parser placed is not a name the document
+            // declares and not a value it stores: its function is unknown.
+            uses: Use::UNKNOWN,
+            context: None,
         });
     }
 
@@ -990,37 +1035,73 @@ fn split_fields(line: &str, separator: u8) -> Vec<String> {
 
 fn extract_rbf0(bytes: &[u8], limits: Limits, out: &mut Extracted) -> bool {
     let cancel = AtomicBool::new(false);
-    let document = match crate::rbf0::parse(bytes, &crate::rbf0::Limits::default(), &cancel) {
-        Ok(document) => document,
-        Err(err) => {
-            out.warnings.push(format!("rbf0: {err}"));
-            return false;
-        }
-    };
+    let document =
+        match crate::rbf0::decode_complete(bytes, &crate::rbf0::Limits::default(), &cancel) {
+            Ok(document) => document,
+            Err(err) => {
+                out.warnings.push(format!("rbf0: {err}"));
+                return false;
+            }
+        };
     out.parsed = true;
     let mut collector = Collector::new(limits);
-    for name in &document.field_names {
-        collector.push(name, Origin::Field);
-    }
-    for text in &document.string_texts {
-        collector.push_text(text, Origin::Value);
-        if let Some(hash) = hash_literal(text, None) {
-            collector.hash(hash);
-        }
-    }
-    for text in &document.attribute_texts {
-        collector.push_text(text, Origin::AttributeValue);
-        if let Some(hash) = hash_literal(text, None) {
-            collector.hash(hash);
-        }
+    if document.root_started() {
+        walk_rbf0(&document, &document.root, None, &mut collector);
     }
     collector.finish(out);
     true
 }
 
+fn walk_rbf0(
+    document: &crate::rbf0::Document,
+    element: &crate::rbf0::Element,
+    parent: Option<NameContext>,
+    collector: &mut Collector,
+) {
+    let owner = document
+        .name(element.index)
+        .map(|name| NameContext::structure(crate::schema::identifier_hash(name.as_bytes())));
+    if let Some(name) = document.name(element.index) {
+        collector.push_owned(name, Origin::Field, parent);
+    }
+    for attribute in &element.attributes {
+        if let Some(name) = document.name(attribute.index) {
+            collector.push_owned(name, Origin::Field, owner);
+        }
+        if let Some((text, _)) = attribute.value.text() {
+            collector.push_owned_text(text, Origin::AttributeValue, owner);
+            if let Some(hash) = hash_literal(text, None) {
+                collector.hash(hash);
+            }
+        }
+    }
+    for field in element.fields() {
+        if let Some(name) = document.name(field.index) {
+            collector.push_owned(name, Origin::Field, owner);
+        }
+        if let Some((text, _)) = field.value.text() {
+            collector.push_owned_text(text, Origin::Value, owner);
+            if let Some(hash) = hash_literal(text, None) {
+                collector.hash(hash);
+            }
+        }
+    }
+    for text in element.texts() {
+        if let Some((text, _)) = text.text() {
+            collector.push_owned_text(text, Origin::Text, owner);
+            if let Some(hash) = hash_literal(text, None) {
+                collector.hash(hash);
+            }
+        }
+    }
+    for child in element.elements() {
+        walk_rbf0(document, child, owner, collector);
+    }
+}
+
 struct Collector {
     limits: Limits,
-    seen: HashSet<String>,
+    seen: HashSet<(String, Option<NameContext>)>,
     candidates: Vec<Candidate>,
     hashes: Vec<HashCandidate>,
     seen_hashes: HashSet<HashCandidate>,
@@ -1051,20 +1132,32 @@ impl Collector {
     }
 
     fn push(&mut self, text: &str, origin: Origin) {
-        self.push_trimmed(text, origin);
+        self.push_trimmed(text, origin, None);
+    }
+
+    fn push_owned(&mut self, text: &str, origin: Origin, context: Option<NameContext>) {
+        self.push_trimmed(text, origin, context);
     }
 
     fn push_text(&mut self, text: &str, origin: Origin) {
+        self.push_text_owned(text, origin, None);
+    }
+
+    fn push_owned_text(&mut self, text: &str, origin: Origin, context: Option<NameContext>) {
+        self.push_text_owned(text, origin, context);
+    }
+
+    fn push_text_owned(&mut self, text: &str, origin: Origin, context: Option<NameContext>) {
         let trimmed = text.trim();
-        self.push_trimmed(trimmed, origin);
+        self.push_trimmed(trimmed, origin, context);
         if trimmed.split_whitespace().count() > 1 {
             for token in trimmed.split_whitespace() {
-                self.push_trimmed(token, origin);
+                self.push_trimmed(token, origin, context);
             }
         }
     }
 
-    fn push_trimmed(&mut self, text: &str, origin: Origin) {
+    fn push_trimmed(&mut self, text: &str, origin: Origin, context: Option<NameContext>) {
         if self.at_limit() {
             return;
         }
@@ -1075,12 +1168,14 @@ impl Collector {
             self.rejected += 1;
             return;
         }
-        if !self.seen.insert(text.to_string()) {
+        if !self.seen.insert((text.to_string(), context)) {
             return;
         }
         self.candidates.push(Candidate {
             text: text.to_string(),
             origin,
+            uses: origin.uses(),
+            context,
         });
     }
 

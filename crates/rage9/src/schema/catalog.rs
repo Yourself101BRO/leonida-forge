@@ -46,6 +46,7 @@ use crate::rpf::names::table::is_checked_name;
 use super::hash::identifier_hash;
 use super::index::DerivedNames;
 use super::inventory::{Category, Inventory};
+use crate::rpf::names::Use;
 
 /// The only supported format version of a schema name file.
 pub const VERSION: u32 = 1;
@@ -130,6 +131,8 @@ pub struct Candidate {
     pub sources: Vec<Source>,
     /// The stated basis of an adjudicated identity, if this text has one.
     pub basis: Option<String>,
+    /// The native owner this candidate belongs to. `None` is global.
+    pub context: Option<crate::rpf::names::NameContext>,
 }
 
 impl Candidate {
@@ -384,9 +387,13 @@ fn add(
     text: Cow<'static, str>,
     source: Source,
     basis: Option<&str>,
+    context: Option<crate::rpf::names::NameContext>,
 ) {
     let basis = basis_of(source, basis);
-    if let Some(existing) = candidates.iter_mut().find(|entry| entry.text == text) {
+    if let Some(existing) = candidates
+        .iter_mut()
+        .find(|entry| entry.text == text && entry.context == context)
+    {
         if !existing.sources.contains(&source) {
             existing.sources.push(source);
             existing
@@ -402,6 +409,7 @@ fn add(
         text,
         sources: vec![source],
         basis,
+        context,
     });
 }
 
@@ -423,24 +431,41 @@ fn status_of(candidates: &[Candidate]) -> Status {
     }
 }
 
+/// Whether a table record can name a schema item in metadata.
+///
+/// A record that states only `filename` or `text` is stored data, not a name.
+/// An unclassified record remains eligible only when its text can be an
+/// identifier, because an old table may predate roles.
+pub(crate) fn table_entry_is_identifier(entry: &crate::rpf::names::table::TableEntry) -> bool {
+    entry.uses.includes(Use::IDENTIFIER)
+        || (entry.uses.is_unknown()
+            && crate::rpf::names::harvest::looks_like_identifier(&entry.name))
+}
+
 impl Catalog {
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// An index over an archive name table: every entry, each path component,
-    /// and each component's stem. This is the same derivation the archive
-    /// commands use, so a table of archive paths can still name a field such as
-    /// `fMass`.
+    /// An index over an archive name table: every entry whose observed role is
+    /// an identifier, each path component, and each component's stem.
+    ///
+    /// A record that states only `filename` or `text` is stored data, not a
+    /// schema name, so it must not become an identifier candidate. A record
+    /// that states no role at all is kept as the documented fallback, because a
+    /// table written before roles existed may still name a field.
     ///
     /// The candidates are owned. For the shared built-in tables,
     /// [`Catalog::from_derived`] derives the same catalog without copying it.
     pub fn from_table(table: &StringTable) -> Self {
         let mut catalog = Self::new();
         for entry in table.entries() {
-            catalog.insert_name(&entry.name, Source::Dictionary);
+            if !table_entry_is_identifier(entry) {
+                continue;
+            }
+            catalog.insert_name_in_context(&entry.name, Source::Dictionary, entry.context);
             for component in entry.name.split(['/', '\\']) {
-                catalog.insert_name(component, Source::Dictionary);
+                catalog.insert_name_in_context(component, Source::Dictionary, entry.context);
             }
         }
         catalog
@@ -595,6 +620,34 @@ impl Catalog {
         Some(hash)
     }
 
+    /// Indexes one name and its stem in a native context.
+    fn insert_name_in_context(
+        &mut self,
+        text: &str,
+        source: Source,
+        context: Option<crate::rpf::names::NameContext>,
+    ) {
+        self.insert_text_in_context(text, source, context);
+        if let Some((stem, _)) = text.rsplit_once('.')
+            && !stem.is_empty()
+        {
+            self.insert_text_in_context(stem, source, context);
+        }
+    }
+
+    fn insert_text_in_context(
+        &mut self,
+        text: &str,
+        source: Source,
+        context: Option<crate::rpf::names::NameContext>,
+    ) {
+        if !is_checked_name(text) {
+            return;
+        }
+        let hash = identifier_hash(text.as_bytes());
+        self.store_in_context(hash, Cow::Owned(text.to_string()), source, None, context);
+    }
+
     /// Indexes one text, only when the inventory holds the hash it produces.
     pub fn insert_in(&mut self, inventory: &Inventory, text: &str, source: Source) -> Option<u32> {
         if !is_checked_name(text) {
@@ -611,7 +664,24 @@ impl Catalog {
     /// Stores one candidate. Every insert path goes through here, so a hash
     /// keeps every distinct text it is offered.
     fn store(&mut self, hash: u32, text: Cow<'static, str>, source: Source, basis: Option<&str>) {
-        add(self.direct().entry(hash).or_default(), text, source, basis);
+        self.store_in_context(hash, text, source, basis, None);
+    }
+
+    fn store_in_context(
+        &mut self,
+        hash: u32,
+        text: Cow<'static, str>,
+        source: Source,
+        basis: Option<&str>,
+        context: Option<crate::rpf::names::NameContext>,
+    ) {
+        add(
+            self.direct().entry(hash).or_default(),
+            text,
+            source,
+            basis,
+            context,
+        );
     }
 
     /// The layer an insert appends to, created when the last layer is not a
@@ -752,25 +822,103 @@ impl Catalog {
                     let Some(candidates) = map.get(&hash) else {
                         continue;
                     };
-                    for candidate in candidates {
+                    for candidate in candidates
+                        .iter()
+                        .filter(|candidate| candidate.context.is_none())
+                    {
                         for source in &candidate.sources {
                             add(
                                 &mut out,
                                 candidate.text.clone(),
                                 *source,
                                 candidate.basis.as_deref(),
+                                None,
                             );
                         }
                     }
                 }
                 Layer::Derived(names) => {
                     for text in names.index().texts(names.table(), hash) {
-                        add(&mut out, text, Source::Dictionary, None);
+                        add(&mut out, text, Source::Dictionary, None, None);
                     }
                 }
             }
         }
         out
+    }
+
+    /// The candidates for a hash in one native context. `None` is a
+    /// context-free lookup and reads only global records; it never selects a
+    /// scoped record arbitrarily. A known context prefers its exact records and
+    /// falls back to the global records only when the context has none.
+    pub fn lookup_in_context(
+        &self,
+        hash: u32,
+        context: Option<crate::rpf::names::NameContext>,
+    ) -> Candidates {
+        let Some(context) = context else {
+            return self.lookup(hash);
+        };
+        let mut out: Vec<Candidate> = Vec::new();
+        for layer in &self.layers {
+            match layer {
+                Layer::Owned(map) => {
+                    let Some(candidates) = map.get(&hash) else {
+                        continue;
+                    };
+                    for candidate in candidates
+                        .iter()
+                        .filter(|candidate| candidate.context == Some(context))
+                    {
+                        for source in &candidate.sources {
+                            add(
+                                &mut out,
+                                candidate.text.clone(),
+                                *source,
+                                candidate.basis.as_deref(),
+                                Some(context),
+                            );
+                        }
+                    }
+                }
+                Layer::Derived(names) => {
+                    for text in names
+                        .index()
+                        .texts_in_context(names.table(), hash, Some(context))
+                    {
+                        add(&mut out, text, Source::Dictionary, None, Some(context));
+                    }
+                }
+            }
+        }
+        if out.is_empty() {
+            return self.lookup(hash);
+        }
+        Candidates::new(out)
+    }
+
+    /// The resolution of a hash in one native context.
+    pub fn resolve_in_context(
+        &self,
+        hash: u32,
+        context: Option<crate::rpf::names::NameContext>,
+    ) -> Resolution {
+        let candidates = self.lookup_in_context(hash, context);
+        match status_of(&candidates) {
+            Status::Unresolved => Resolution::Unresolved,
+            Status::Unique => Resolution::Unique(candidates[0].clone()),
+            Status::Ambiguous => Resolution::Ambiguous(candidates),
+            Status::Verified => {
+                let candidate = candidates
+                    .iter()
+                    .find(|entry| entry.verified())
+                    .expect("the status says one candidate is verified");
+                Resolution::Verified {
+                    candidate: candidate.clone(),
+                    alternatives: candidates.len() - 1,
+                }
+            }
+        }
     }
 
     /// How well a hash is named.
@@ -1282,10 +1430,115 @@ mod tests {
         &'static StringTable,
         &'static crate::schema::index::NameIndex,
     ) {
-        let table: &'static StringTable = Box::leak(Box::new(StringTable::parse(text.as_bytes())));
+        let parsed = StringTable::parse(text.as_bytes());
+        let mut names = StringTable::default();
+        for entry in parsed.entries() {
+            names.add(crate::rpf::names::table::TableEntry {
+                name: entry.name.clone(),
+                uses: Use::IDENTIFIER,
+                declared: entry.declared,
+                context: None,
+            });
+        }
+        let table: &'static StringTable = Box::leak(Box::new(names));
         let index: &'static crate::schema::index::NameIndex =
             Box::leak(Box::new(crate::schema::index::NameIndex::build(table)));
         (table, index)
+    }
+
+    #[test]
+    fn a_text_only_record_is_not_an_identifier_candidate() {
+        use crate::rpf::names::table::TableEntry;
+
+        let mut table = StringTable::default();
+        table.add(TableEntry {
+            name: "fMass".into(),
+            uses: Use::IDENTIFIER,
+            declared: None,
+            context: None,
+        });
+        table.add(TableEntry {
+            name: "a stored value".into(),
+            uses: Use::TEXT,
+            declared: None,
+            context: None,
+        });
+        table.add(TableEntry {
+            name: "a/path/name.rpf".into(),
+            uses: Use::FILENAME,
+            declared: None,
+            context: None,
+        });
+        table.add(TableEntry {
+            name: "0A/ǈW".into(),
+            uses: Use::UNKNOWN,
+            declared: None,
+            context: None,
+        });
+        table.add(TableEntry {
+            name: "unclassifiedField".into(),
+            uses: Use::UNKNOWN,
+            declared: None,
+            context: None,
+        });
+        let catalog = Catalog::from_table(&table);
+        assert!(!catalog.lookup(identifier_hash(b"fMass")).is_empty());
+        assert!(
+            catalog
+                .lookup(identifier_hash(b"a stored value"))
+                .is_empty()
+        );
+        assert!(
+            catalog
+                .lookup(identifier_hash(b"a/path/name.rpf"))
+                .is_empty()
+        );
+        assert!(
+            catalog
+                .lookup(identifier_hash("0A/ǈW".as_bytes()))
+                .is_empty()
+        );
+        assert!(
+            !catalog
+                .lookup(identifier_hash(b"unclassifiedField"))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_derived_table_applies_the_same_identifier_rule() {
+        use crate::rpf::names::table::TableEntry;
+
+        let mut table = StringTable::default();
+        for (name, uses) in [
+            ("data/effects/vfxglassinfo.zmt", Use::FILENAME),
+            ("0A/ǈW", Use::UNKNOWN),
+            ("unclassifiedField", Use::UNKNOWN),
+            ("fMass", Use::IDENTIFIER),
+        ] {
+            table.add(TableEntry {
+                name: name.into(),
+                uses,
+                declared: None,
+                context: None,
+            });
+        }
+        let source: &'static StringTable = Box::leak(Box::new(table));
+        let index: &'static crate::schema::index::NameIndex =
+            Box::leak(Box::new(crate::schema::index::NameIndex::build(source)));
+        let catalog = Catalog::from_derived(DerivedNames::new(source, index));
+        assert!(catalog.lookup(identifier_hash(b"vfxglassinfo")).is_empty());
+        assert!(
+            catalog
+                .lookup(identifier_hash("0A/ǈW".as_bytes()))
+                .is_empty()
+        );
+        assert!(
+            !catalog
+                .lookup(identifier_hash(b"unclassifiedField"))
+                .is_empty()
+        );
+        assert!(!catalog.lookup(identifier_hash(b"fMass")).is_empty());
     }
 
     #[test]
@@ -1450,6 +1703,7 @@ mod tests {
                 Cow::Owned(text.clone()),
                 Source::Executable,
                 None,
+                None,
             );
         }
         let mut catalog = Catalog::new();
@@ -1528,14 +1782,23 @@ mod tests {
     fn a_final_table_record_without_a_newline_is_included() {
         let table = StringTable::parse(b"Position\nFlags\nfMa");
         assert_eq!(table.entries().len(), 3);
-        let catalog = Catalog::from_table(&table);
+
+        let mut names = StringTable::default();
+        for name in ["Position", "Flags", "fMa"] {
+            names.add(crate::rpf::names::table::TableEntry {
+                name: name.into(),
+                uses: Use::IDENTIFIER,
+                declared: None,
+                context: None,
+            });
+        }
+        let catalog = Catalog::from_table(&names);
         assert!(matches!(
             catalog.resolve(identifier_hash(b"fMa")),
             Resolution::Unique(_)
         ));
 
-        let source: &'static StringTable =
-            Box::leak(Box::new(StringTable::parse(b"Position\nfMa")));
+        let source: &'static StringTable = Box::leak(Box::new(names));
         let index: &'static crate::schema::index::NameIndex =
             Box::leak(Box::new(crate::schema::index::NameIndex::build(source)));
         let derived = Catalog::from_derived(DerivedNames::new(source, index));
@@ -1563,8 +1826,56 @@ mod tests {
     }
 
     #[test]
-    fn a_name_table_offers_its_components_and_stems() {
+    fn a_filename_table_does_not_offer_identifier_candidates() {
         let table = StringTable::parse(b"data/effects/vfxglassinfo.zmt\n");
+        let catalog = Catalog::from_table(&table);
+        assert!(catalog.lookup(identifier_hash(b"vfxglassinfo")).is_empty());
+        assert!(catalog.is_empty());
+    }
+
+    #[test]
+    fn a_catalog_keeps_a_context_separate_from_global() {
+        use crate::rpf::names::NameContext;
+        use crate::rpf::names::table::TableEntry;
+
+        let owner = NameContext::structure(0x1234_5678);
+        let hash = 0x18be_d31f;
+        let mut table = StringTable::default();
+        for (name, context) in [("aqaa", None), ("elue", Some(owner))] {
+            table.add(TableEntry {
+                name: name.into(),
+                uses: Use::IDENTIFIER,
+                declared: None,
+                context,
+            });
+        }
+        let catalog = Catalog::from_table(&table);
+        assert_eq!(
+            catalog.resolve(hash).status(),
+            Status::Unique,
+            "a context-free lookup reads only the global record"
+        );
+        assert!(matches!(
+            catalog.resolve_in_context(hash, Some(owner)),
+            Resolution::Unique(candidate) if candidate.text == "elue"
+        ));
+        assert!(matches!(
+            catalog.resolve_in_context(hash, Some(NameContext::structure(0x8765_4321))),
+            Resolution::Unique(candidate) if candidate.text == "aqaa"
+        ));
+    }
+
+    #[test]
+    fn an_identifier_record_offers_its_components_and_stems() {
+        use crate::rpf::names::table::TableEntry;
+
+        let mut table = StringTable::default();
+        table.add(TableEntry {
+            name: "data/effects/vfxglassinfo.zmt".into(),
+            uses: Use::IDENTIFIER,
+            declared: None,
+            context: None,
+        });
         let catalog = Catalog::from_table(&table);
         assert_eq!(
             catalog.lookup(identifier_hash(b"vfxglassinfo"))[0].text,

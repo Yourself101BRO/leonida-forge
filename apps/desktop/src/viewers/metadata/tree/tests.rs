@@ -5,9 +5,21 @@ use lforge_rage9::schema::Catalog;
 use super::*;
 
 fn names(lines: &str) -> Catalog {
-    Catalog::from_table(&lforge_rage9::rpf::names::StringTable::parse(
-        lines.as_bytes(),
-    ))
+    use lforge_rage9::rpf::names::Use;
+    use lforge_rage9::rpf::names::table::TableEntry;
+
+    // A metadata name is an identifier, not a file name. The catalog keeps
+    // exactly those records for this context.
+    let mut table = lforge_rage9::rpf::names::StringTable::default();
+    for line in lines.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        table.add(TableEntry {
+            name: line.to_string().into(),
+            uses: Use::IDENTIFIER,
+            declared: None,
+            context: None,
+        });
+    }
+    Catalog::from_table(&table)
 }
 
 fn document() -> Document {
@@ -1280,6 +1292,32 @@ fn an_ambiguous_hash_names_no_spelling_and_gives_its_count() {
     // Neither spelling may lead the row: that would read as the answer.
     assert!(!row.label.contains("aqaa"), "{}", row.label);
     assert!(!row.label.contains("elue"), "{}", row.label);
+}
+
+#[test]
+fn a_field_uses_the_structure_context_when_one_is_recorded() {
+    use lforge_rage9::rpf::names::{NameContext, StringTable, TableEntry, Use};
+
+    let hash = lforge_rage9::schema::identifier_hash(b"aqaa");
+    let document = document_named(hash);
+    let owner = NameContext::structure(document.structures[0].name);
+    let mut table = StringTable::default();
+    for (name, context) in [("aqaa", None), ("elue", Some(owner))] {
+        table.add(TableEntry {
+            name: name.into(),
+            uses: Use::IDENTIFIER,
+            declared: None,
+            context,
+        });
+    }
+    let tree = build(&document, &Catalog::from_table(&table));
+    let row = tree
+        .rows
+        .iter()
+        .find(|row| row.label.starts_with(&format!("0x{hash:08X}")))
+        .expect("the field row");
+    assert!(row.label.contains("elue"), "{}", row.label);
+    assert!(!row.label.contains("aqaa"), "{}", row.label);
 }
 
 #[test]

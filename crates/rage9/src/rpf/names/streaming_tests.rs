@@ -250,6 +250,7 @@ fn a_table_keeps_more_than_the_former_entry_limit() {
             name: format!("entry/{index}").into(),
             uses: Use::FILENAME,
             declared: Some(Key::Key32(index as u32)),
+            context: None,
         }));
     }
     assert_eq!(table.entries().len(), COUNT);

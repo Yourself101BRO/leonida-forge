@@ -22,10 +22,14 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Cursor};
 use std::path::Path;
 
+use super::context::NameContext;
 use super::lines::LineReader;
 use super::lut::Lut;
 use super::uses::Use;
 use super::{Key, fold};
+
+/// The identity of one table entry: its name, declared key and context.
+type SeenKey = (String, Option<Key>, Option<NameContext>);
 
 /// One parsed line.
 ///
@@ -40,6 +44,8 @@ pub struct TableEntry {
     /// The key the name is claimed for. `None` for a candidate path, which is
     /// hashed instead.
     pub declared: Option<Key>,
+    /// The native owner this mapping belongs to. `None` is global.
+    pub context: Option<NameContext>,
 }
 
 /// A parsed table and what was not accepted.
@@ -50,7 +56,7 @@ pub struct TableEntry {
 #[derive(Debug, Clone, Default)]
 pub struct StringTable {
     entries: Vec<TableEntry>,
-    seen: Option<HashMap<(String, Option<Key>), usize>>,
+    seen: Option<HashMap<SeenKey, usize>>,
     skipped: usize,
     duplicates: usize,
 }
@@ -210,7 +216,14 @@ impl StringTable {
         }
         let mut seen = HashMap::with_capacity(self.entries.len());
         for (index, entry) in self.entries.iter().enumerate() {
-            seen.insert((entry.name.as_ref().to_string(), entry.declared), index);
+            seen.insert(
+                (
+                    entry.name.as_ref().to_string(),
+                    entry.declared,
+                    entry.context,
+                ),
+                index,
+            );
         }
         self.seen = Some(seen);
     }
@@ -220,7 +233,11 @@ impl StringTable {
     /// are counted.
     pub fn add(&mut self, entry: TableEntry) -> bool {
         self.enable_positions();
-        let key = (entry.name.as_ref().to_string(), entry.declared);
+        let key = (
+            entry.name.as_ref().to_string(),
+            entry.declared,
+            entry.context,
+        );
         let seen = self.seen.as_ref().expect("positions were built above");
         if let Some(&index) = seen.get(&key) {
             self.entries[index].uses = self.entries[index].uses.union(entry.uses);
@@ -260,6 +277,7 @@ impl StringTable {
                 name: Cow::Owned(entry.name.clone()),
                 uses: entry.uses,
                 declared: Some(entry.hash),
+                context: entry.context,
             }) {
                 added += 1;
             }
@@ -269,6 +287,7 @@ impl StringTable {
                 name: Cow::Owned(string.text.clone()),
                 uses: string.uses,
                 declared: Some(string.hash),
+                context: string.context,
             }) {
                 added += 1;
             }
@@ -278,6 +297,45 @@ impl StringTable {
 
     pub fn entries(&self) -> &[TableEntry] {
         &self.entries
+    }
+
+    /// The records that declare `key` and serve `use`. A lookup for a stored
+    /// string asks for [`Use::TEXT`], an identifier lookup for
+    /// [`Use::IDENTIFIER`] and a file-name lookup for [`Use::FILENAME`]. A
+    /// record that states no role serves only a lookup that accepts the
+    /// documented fallback, which the caller decides.
+    pub fn matching_use(&self, key: Key, requested: Use) -> impl Iterator<Item = &TableEntry> {
+        self.entries.iter().filter(move |entry| {
+            if entry.declared != Some(key) || entry.context.is_some() {
+                return false;
+            }
+            if requested.is_unknown() {
+                entry.uses.is_unknown()
+            } else {
+                entry.uses.includes(requested)
+            }
+        })
+    }
+
+    /// The records for `key`, `use` and an exact native context. This does
+    /// not fall back to a global record; the resolver decides when that is
+    /// safe.
+    pub fn matching_use_in_context(
+        &self,
+        key: Key,
+        requested: Use,
+        context: Option<NameContext>,
+    ) -> impl Iterator<Item = &TableEntry> {
+        self.entries.iter().filter(move |entry| {
+            if entry.declared != Some(key) || entry.context != context {
+                return false;
+            }
+            if requested.is_unknown() {
+                entry.uses.is_unknown()
+            } else {
+                entry.uses.includes(requested)
+            }
+        })
     }
 
     /// The position of the entry `name` declares for `declared`, when the table
@@ -293,7 +351,20 @@ impl StringTable {
     pub fn position(&self, name: &str, declared: Option<Key>) -> Option<usize> {
         self.seen
             .as_ref()?
-            .get(&(name.to_owned(), declared))
+            .get(&(name.to_owned(), declared, None))
+            .copied()
+    }
+
+    /// The position of a mapping in its native context.
+    pub fn position_in_context(
+        &self,
+        name: &str,
+        declared: Option<Key>,
+        context: Option<NameContext>,
+    ) -> Option<usize> {
+        self.seen
+            .as_ref()?
+            .get(&(name.to_owned(), declared, context))
             .copied()
     }
 
@@ -332,12 +403,14 @@ fn parse_entry(line: &str) -> Option<TableEntry> {
                 // A declared line is a name the user asserts for a key.
                 uses: Use::FILENAME,
                 declared: Some(parse_key(key)?),
+                context: None,
             })
         }
         None => Some(TableEntry {
             name: Cow::Owned(checked_name(line)?),
             uses: Use::FILENAME,
             declared: None,
+            context: None,
         }),
     }
 }
@@ -389,6 +462,16 @@ pub(crate) fn is_checked_name(name: &str) -> bool {
 /// The normalized bytes two spellings are compared by.
 pub fn normalized(name: &str) -> Vec<u8> {
     name.as_bytes().iter().copied().map(fold).collect()
+}
+
+/// The normalization one namespace's hash applies to its input. The metadata
+/// identifier hash reads the bytes as written, so it has no fold.
+pub fn normalized_for(class: crate::rpf::names::Class, name: &str) -> Vec<u8> {
+    if class == crate::rpf::names::Class::Metadata32 {
+        name.as_bytes().to_vec()
+    } else {
+        normalized(name)
+    }
 }
 
 #[cfg(test)]

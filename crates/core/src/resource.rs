@@ -542,6 +542,7 @@ mod tests {
                         text: (*text).to_string(),
                         declared: false,
                         algorithm: Class::Hash64,
+                        context: None,
                         verified: *verified,
                     })
                     .collect(),

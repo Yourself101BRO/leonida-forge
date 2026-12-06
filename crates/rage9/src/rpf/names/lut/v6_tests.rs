@@ -1,10 +1,11 @@
 //! The three-column record: `hash<TAB>text<TAB>use`.
 
 use super::*;
+use crate::rpf::names::table::normalized_for;
 use crate::rpf::names::{Class, Key, Use, hash64, joaat};
 
 fn declarations(namespace: &str) -> String {
-    format!("# leonida-forge-lut: 6\n# namespace: {namespace}\n\n")
+    format!("# leonida-forge-lut: 7\n# namespace: {namespace}\n\n")
 }
 
 fn parse_namespace(text: &str) -> Lut {
@@ -100,6 +101,38 @@ fn a_repeated_text_keeps_every_use_it_arrives_with() {
 }
 
 #[test]
+fn spellings_that_differ_only_by_hash_folding_share_one_record() {
+    let key = Key::Hash64(hash64(b"levels/props/a"));
+    let table = Lut::stems(
+        Class::Hash64,
+        [
+            (key, r"Levels\Props\A".to_string(), Use::FILENAME),
+            (key, "levels/props/a".to_string(), Use::TEXT),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        table.strings().len(),
+        1,
+        "one folded spelling is one record"
+    );
+    assert_eq!(table.strings()[0].uses.to_field(), "filename,text");
+    assert_eq!(table.duplicates(), 1);
+}
+
+#[test]
+fn metadata_spellings_are_not_folded_together() {
+    assert_ne!(
+        normalized_for(Class::Metadata32, "Position"),
+        normalized_for(Class::Metadata32, "position")
+    );
+    assert_eq!(
+        normalized_for(Class::Hash64, "Position"),
+        normalized_for(Class::Hash64, "position")
+    );
+}
+
+#[test]
 fn one_key_may_carry_several_texts() {
     let key = Key::Hash64(hash64(b"a/b"));
     let dialogue = "He was a good man.";
@@ -146,7 +179,7 @@ fn crlf_lines_are_accepted() {
     assert_eq!(
         table.to_text(),
         format!(
-            "{}# leonida-forge-lut: 6\n# namespace: hash64\n\n{key}\tlevels/props/a\tfilename\n",
+            "{}# leonida-forge-lut: 7\n# namespace: hash64\n\n{key}\tlevels/props/a\tfilename\n",
             ""
         )
     );

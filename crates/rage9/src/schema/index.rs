@@ -23,8 +23,8 @@
 
 use std::borrow::Cow;
 
-use crate::rpf::names::StringTable;
 use crate::rpf::names::table::is_checked_name;
+use crate::rpf::names::{NameContext, StringTable};
 
 use super::hash::identifier_hash;
 
@@ -81,6 +81,7 @@ impl TextRef {
 struct IndexEntry {
     hash: u32,
     text: TextRef,
+    context: Option<NameContext>,
 }
 
 /// The identifier hashes of one immutable name table, sorted, with every text
@@ -114,6 +115,9 @@ impl NameIndex {
         let mut texts: Vec<IndexEntry> = Vec::with_capacity(table.entries().len() * 2);
         let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(8);
         for (number, entry) in table.entries().iter().enumerate() {
+            if !super::catalog::table_entry_is_identifier(entry) {
+                continue;
+            }
             let entry_number = u32::try_from(number).expect("a table fits a u32 of entries");
             let name = entry.name.as_ref();
             ranges.clear();
@@ -127,20 +131,22 @@ impl NameIndex {
                     hash: identifier_hash(text.as_bytes()),
                     text: text_ref(entry_number, start, len)
                         .expect("a name component exceeds the index representation"),
+                    context: entry.context,
                 });
             }
         }
         // Stable, so the texts of one hash keep the order the table offered
         // them and a repeated text is recognised as one candidate.
-        texts.sort_by_key(|entry| entry.hash);
+        texts.sort_by_key(|entry| (entry.hash, entry.context));
         let mut kept: Vec<IndexEntry> = Vec::new();
         let mut hashes: Vec<u32> = Vec::new();
         let mut ambiguous = 0;
         let mut start = 0;
         while start < texts.len() {
             let hash = texts[start].hash;
+            let context = texts[start].context;
             let mut end = start + 1;
-            while end < texts.len() && texts[end].hash == hash {
+            while end < texts.len() && texts[end].hash == hash && texts[end].context == context {
                 end += 1;
             }
             let group = &texts[start..end];
@@ -157,7 +163,9 @@ impl NameIndex {
             } else {
                 push_distinct_by_text(table, group, &mut kept);
             }
-            hashes.push(hash);
+            if hashes.last() != Some(&hash) {
+                hashes.push(hash);
+            }
             if kept.len() - first > 1 {
                 ambiguous += 1;
             }
@@ -211,16 +219,37 @@ impl NameIndex {
         end - start
     }
 
-    /// The texts that reproduce `hash`, in the order the table offered them.
+    /// The global texts that reproduce `hash`, in the order the table offered
+    /// them. A contextual record is never a context-free answer.
     pub fn texts<'a>(
         &'a self,
         table: &'a StringTable,
         hash: u32,
     ) -> impl Iterator<Item = Cow<'a, str>> + 'a {
+        self.texts_in_context(table, hash, None)
+    }
+
+    /// The texts for `hash` in exactly one context. `None` selects the global
+    /// records.
+    pub fn texts_in_context<'a>(
+        &'a self,
+        table: &'a StringTable,
+        hash: u32,
+        context: Option<NameContext>,
+    ) -> impl Iterator<Item = Cow<'a, str>> + 'a {
         let (start, end) = self.range(hash);
         self.entries[start..end]
             .iter()
+            .filter(move |entry| entry.context == context)
             .map(move |entry| entry.text.text(table))
+    }
+
+    /// Whether any contextual record names `hash`.
+    pub fn has_context(&self, hash: u32) -> bool {
+        let (start, end) = self.range(hash);
+        self.entries[start..end]
+            .iter()
+            .any(|entry| entry.context.is_some())
     }
 
     fn range(&self, hash: u32) -> (usize, usize) {
@@ -354,7 +383,17 @@ mod tests {
     use super::*;
 
     fn table(text: &str) -> StringTable {
-        StringTable::parse(text.as_bytes())
+        let parsed = StringTable::parse(text.as_bytes());
+        let mut table = StringTable::default();
+        for entry in parsed.entries() {
+            table.add(crate::rpf::names::TableEntry {
+                name: entry.name.clone(),
+                uses: crate::rpf::names::Use::IDENTIFIER,
+                declared: entry.declared,
+                context: None,
+            });
+        }
+        table
     }
 
     /// A table and its index with the `'static` lifetime a derived layer needs.
@@ -372,8 +411,9 @@ mod tests {
             .into_iter()
             .map(|name| crate::rpf::names::TableEntry {
                 name: Cow::Borrowed(name),
-                uses: crate::rpf::names::Use::FILENAME,
+                uses: crate::rpf::names::Use::IDENTIFIER,
                 declared: None,
+                context: None,
             })
             .collect();
         Box::leak(Box::new(StringTable::from_records(entries)))
@@ -586,6 +626,7 @@ mod tests {
                     start: 0,
                     len: 3,
                 },
+                context: None,
             })
             .collect();
         let mut with_duplicate = group.clone();
@@ -657,6 +698,36 @@ mod tests {
         assert_eq!(first, second);
         let hash = identifier_hash(b"fMass");
         assert_eq!(first.lookup(hash).to_vec(), second.lookup(hash).to_vec());
+    }
+
+    #[test]
+    fn the_index_keeps_global_and_contextual_texts_apart() {
+        use crate::rpf::names::{NameContext, StringTable, TableEntry, Use};
+
+        let owner = NameContext::structure(0x1234_5678);
+        let mut table = StringTable::default();
+        for (name, context) in [("aqaa", None), ("elue", Some(owner))] {
+            table.add(TableEntry {
+                name: name.into(),
+                uses: Use::IDENTIFIER,
+                declared: None,
+                context,
+            });
+        }
+        let table: &'static StringTable = Box::leak(Box::new(table));
+        let index: &'static NameIndex = Box::leak(Box::new(NameIndex::build(table)));
+        let hash = identifier_hash(b"aqaa");
+        let global: Vec<String> = index
+            .texts(table, hash)
+            .map(|text| text.into_owned())
+            .collect();
+        assert_eq!(global, ["aqaa"]);
+        let exact: Vec<String> = index
+            .texts_in_context(table, hash, Some(owner))
+            .map(|text| text.into_owned())
+            .collect();
+        assert_eq!(exact, ["elue"]);
+        assert!(index.has_context(hash));
     }
 
     #[test]

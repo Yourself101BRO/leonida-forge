@@ -16,6 +16,7 @@ use lforge_rage9::psin::pso::{
     Scalar, Value,
 };
 use lforge_rage9::rbf0 as rbf;
+use lforge_rage9::rpf::names::NameContext;
 use lforge_rage9::schema::{Catalog, Resolution};
 
 /// Rows one page materializes. The view keeps every row reachable: a page
@@ -181,7 +182,12 @@ fn hash64(value: u64) -> String {
 /// an established name is never confused with a preimage that merely hashes
 /// the same.
 fn name_of(names: &Catalog, hash: u32) -> String {
-    match names.resolve(hash) {
+    name_of_in(names, hash, None)
+}
+
+/// The name the catalog offers beside a hash in one native owner context.
+fn name_of_in(names: &Catalog, hash: u32, context: Option<NameContext>) -> String {
+    match names.resolve_in_context(hash, context) {
         Resolution::Unresolved => String::new(),
         Resolution::Unique(candidate) => format!("  \u{00B7}  {}", candidate.text),
         Resolution::Verified {
@@ -280,17 +286,22 @@ fn reference_text(reference: &Reference) -> (String, Tone) {
 }
 
 /// The detail text of one field value.
-fn value_text(value: &Value, names: &Catalog) -> (String, Tone) {
-    value_text_with(value, names, MAX_BYTES_SHOWN)
+fn value_text_in(value: &Value, names: &Catalog, context: Option<NameContext>) -> (String, Tone) {
+    value_text_with(value, names, MAX_BYTES_SHOWN, context)
 }
 
 /// The value text for the copy action: the row's reading, but every byte of a
 /// value the row only samples.
-fn value_copy_text(value: &Value, names: &Catalog) -> String {
-    value_text_with(value, names, usize::MAX).0
+fn value_copy_text_in(value: &Value, names: &Catalog, context: Option<NameContext>) -> String {
+    value_text_with(value, names, usize::MAX, context).0
 }
 
-fn value_text_with(value: &Value, names: &Catalog, byte_limit: usize) -> (String, Tone) {
+fn value_text_with(
+    value: &Value,
+    names: &Catalog,
+    byte_limit: usize,
+    context: Option<NameContext>,
+) -> (String, Tone) {
     match value {
         Value::Scalar(scalar) => {
             let text = scalar_text(scalar);
@@ -298,10 +309,10 @@ fn value_text_with(value: &Value, names: &Catalog, byte_limit: usize) -> (String
                 Scalar::Hash32(inner) => {
                     // A stored value hash is not a schema identifier; the row
                     // reports what text, if any, reproduces it.
-                    match names.resolve(*inner) {
+                    match names.resolve_in_context(*inner, context) {
                         Resolution::Unresolved => (format!("hash32 {text}"), Tone::Muted),
                         _ => (
-                            format!("hash32 {text}{}", name_of(names, *inner)),
+                            format!("hash32 {text}{}", name_of_in(names, *inner, context)),
                             Tone::Accent,
                         ),
                     }
@@ -313,7 +324,17 @@ fn value_text_with(value: &Value, names: &Catalog, byte_limit: usize) -> (String
             let named = inner
                 .matches
                 .iter()
-                .map(|member| format!("{}{}", hash32(member.name), name_of(names, member.name)))
+                .map(|member| {
+                    format!(
+                        "{}{}",
+                        hash32(member.name),
+                        name_of_in(
+                            names,
+                            member.name,
+                            Some(NameContext::enumeration(inner.enumeration))
+                        )
+                    )
+                })
                 .collect::<Vec<String>>()
                 .join(", ");
             let text = format!("enum {} {}", hash32(inner.enumeration), inner.value);
@@ -332,7 +353,11 @@ fn value_text_with(value: &Value, names: &Catalog, byte_limit: usize) -> (String
             format!(
                 "structure {}{}",
                 hash32(record.structure),
-                name_of(names, record.structure)
+                name_of_in(
+                    names,
+                    record.structure,
+                    Some(NameContext::structure(record.structure))
+                )
             ),
             Tone::Normal,
         ),
@@ -524,9 +549,9 @@ fn sample_hashes(values: &[u32], names: &Catalog) -> String {
     }
 }
 
-fn field_label(field: &Field, names: &Catalog) -> String {
+fn field_label(field: &Field, names: &Catalog, context: Option<NameContext>) -> String {
     let mut label = hash32(field.name);
-    let name = name_of(names, field.name);
+    let name = name_of_in(names, field.name, context);
     if !name.is_empty() {
         label.push_str(&name);
     }
@@ -588,12 +613,13 @@ impl<'a> Walker<'a> {
     }
 
     fn structure_rows(&mut self, structure: &lforge_rage9::psin::pso::Structure) {
+        let context = NameContext::structure(structure.name);
         self.group(
             1,
             format!(
                 "structure {}{}",
                 hash32(structure.name),
-                name_of(self.names, structure.name)
+                name_of_in(self.names, structure.name, Some(context))
             ),
             format!(
                 "{} bytes, {} fields  \u{00B7}  signature {}, flags {}",
@@ -611,7 +637,7 @@ impl<'a> Walker<'a> {
             let label = if field.is_descriptor() {
                 format!("element descriptor (field {})", hash32(field.name))
             } else {
-                field_label(field, self.names)
+                field_label(field, self.names, Some(context))
             };
             let detail = format!(
                 "type 0x{:04X}  \u{00B7}  offset {}  \u{00B7}  {}  \u{00B7}  aux {}",
@@ -637,12 +663,13 @@ impl<'a> Walker<'a> {
     }
 
     fn enum_rows(&mut self, enumeration: &lforge_rage9::psin::pso::Enumeration) {
+        let context = NameContext::enumeration(enumeration.name);
         self.group(
             1,
             format!(
                 "enum {}{}",
                 hash32(enumeration.name),
-                name_of(self.names, enumeration.name)
+                name_of_in(self.names, enumeration.name, Some(context))
             ),
             format!("{} values", enumeration.values.len()),
             !enumeration.values.is_empty(),
@@ -651,7 +678,7 @@ impl<'a> Walker<'a> {
             let label = format!(
                 "member {}{}",
                 hash32(member.name),
-                name_of(self.names, member.name)
+                name_of_in(self.names, member.name, Some(context))
             );
             let detail = format!("value {}", member.value);
             self.push(Row {
@@ -945,11 +972,12 @@ impl<'a> Walker<'a> {
     }
 
     fn record_rows(&mut self, depth: usize, record: &Record) {
+        let context = NameContext::structure(record.structure);
         let label = format!(
             "record {}  \u{00B7}  {}{}",
             record.offset,
             hash32(record.structure),
-            name_of(self.names, record.structure)
+            name_of_in(self.names, record.structure, Some(context))
         );
         let detail = format!("{} fields", record.fields.len());
         self.push(Row {
@@ -961,22 +989,25 @@ impl<'a> Walker<'a> {
             tone: Tone::Normal,
         });
         for field in &record.fields {
-            self.value_rows(depth + 1, field);
+            self.value_rows(depth + 1, field, Some(context));
         }
     }
 
-    fn value_rows(&mut self, depth: usize, field: &FieldValue) {
+    fn value_rows(&mut self, depth: usize, field: &FieldValue, context: Option<NameContext>) {
         let label = if field.field.is_descriptor() {
             format!(
                 "element descriptor  \u{00B7}  field {}",
                 hash32(field.field.name)
             )
         } else {
-            field_label(&field.field, self.names)
+            field_label(&field.field, self.names, context)
         };
-        let (text, tone) = value_text(&field.value, self.names);
+        let (text, tone) = value_text_in(&field.value, self.names, context);
         // The detail shortens a sampled value; the clipboard does not.
-        let copy = format!("{label} = {}", value_copy_text(&field.value, self.names));
+        let copy = format!(
+            "{label} = {}",
+            value_copy_text_in(&field.value, self.names, context)
+        );
         let expandable = self.has_children(&field.value);
         self.push(Row {
             depth,
@@ -991,8 +1022,9 @@ impl<'a> Walker<'a> {
         }
         match &field.value {
             Value::Structure(record) => {
+                let context = Some(NameContext::structure(record.structure));
                 for inner in &record.fields {
-                    self.value_rows(depth + 1, inner);
+                    self.value_rows(depth + 1, inner, context);
                 }
             }
             Value::Array(array) => match &array.elements {

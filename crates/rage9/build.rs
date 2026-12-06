@@ -10,6 +10,8 @@ use std::path::PathBuf;
 #[allow(dead_code)]
 #[path = "src/rpf/names/builtin_format.rs"]
 mod builtin_format;
+#[path = "src/rpf/names/context.rs"]
+mod context;
 #[path = "src/rpf/names/keys.rs"]
 mod keys;
 #[path = "src/rpf/names/lines.rs"]
@@ -31,6 +33,7 @@ pub use uses::Use;
 /// `schema/hash.rs` reaches the hash functions through this path.
 pub mod rpf {
     pub mod names {
+        pub use crate::context::{ContextKind, NameContext};
         pub use crate::keys::*;
         pub use crate::uses::Use;
     }
@@ -45,7 +48,8 @@ pub mod schema {
 }
 
 /// The sources whose change invalidates the artifact.
-const SOURCES: [&str; 8] = [
+const SOURCES: [&str; 9] = [
+    "src/rpf/names/context.rs",
     "src/rpf/names/keys.rs",
     "src/rpf/names/uses.rs",
     "src/rpf/names/lines.rs",
