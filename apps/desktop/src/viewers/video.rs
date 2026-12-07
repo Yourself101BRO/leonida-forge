@@ -45,6 +45,8 @@ const PUBLISH_INTERVAL: Duration = Duration::from_millis(100);
 const AUDIO_LEAD_MS: u64 = 200;
 /// Lateness that counts as a dropped frame rather than jitter.
 const LATE_TOLERANCE: Duration = Duration::from_millis(100);
+/// How long the picture area must hold still before buffers are rebuilt.
+const CANVAS_DEBOUNCE: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Transport {
@@ -75,6 +77,8 @@ enum Command {
     Select(usize),
     Volume(f32),
     Mute(bool),
+    /// The video content area in physical pixels.
+    Canvas(u32, u32),
 }
 
 struct FrameEvent {
@@ -131,6 +135,13 @@ pub struct VideoViewer {
     /// Frames applied since the last throughput report.
     applied: u32,
     applied_since: Instant,
+    /// The canvas size last sent to the worker, in physical pixels.
+    canvas: Option<(u32, u32)>,
+    /// A canvas size waiting out the debounce.
+    pending_canvas: Option<(u32, u32)>,
+    pending_since: Instant,
+    /// Last window scale factor, so logical bounds become physical pixels.
+    scale: f32,
     _ticker: Task<()>,
 }
 
@@ -187,12 +198,17 @@ impl VideoViewer {
             fullscreen: false,
             applied: 0,
             applied_since: Instant::now(),
+            canvas: None,
+            pending_canvas: None,
+            pending_since: Instant::now(),
+            scale: 1.0,
             _ticker: poll,
         }
     }
 
     /// Takes every message the worker published since the last tick.
     fn poll(&mut self, cx: &mut Context<Self>) -> bool {
+        self.sync_canvas();
         if self.messages.is_none() {
             return false;
         }
@@ -228,6 +244,39 @@ impl VideoViewer {
         !disconnected
     }
 
+    /// Sends the video content area to the worker once it stops moving.
+    ///
+    /// The area is the picture's own bounds in physical pixels, so letterboxing
+    /// and the transport row are excluded and a scaled display is accounted for.
+    /// A size is only sent after the debounce, and a paused movie repaints at
+    /// the new size instead of waiting for the next frame.
+    fn sync_canvas(&mut self) {
+        let width = f32::from(self.surface.size.width) * self.scale;
+        let height = f32::from(self.surface.size.height) * self.scale;
+        if width < 1.0 || height < 1.0 {
+            return;
+        }
+        let wanted = (
+            width.round().clamp(1.0, u32::MAX as f32) as u32,
+            height.round().clamp(1.0, u32::MAX as f32) as u32,
+        );
+        if Some(wanted) == self.canvas {
+            self.pending_canvas = None;
+            return;
+        }
+        if self.pending_canvas == Some(wanted) {
+            if self.pending_since.elapsed() < CANVAS_DEBOUNCE {
+                return;
+            }
+        } else {
+            self.pending_canvas = Some(wanted);
+            self.pending_since = Instant::now();
+            return;
+        }
+        self.canvas = Some(wanted);
+        self.pending_canvas = None;
+        self.send(Command::Canvas(wanted.0, wanted.1));
+    }
     fn apply(&mut self, message: Message, cx: &mut Context<Self>) {
         match message {
             Message::Failed(reason) => self.state = State::Failed(reason),
@@ -361,6 +410,8 @@ pub fn open(
 
 impl Render for VideoViewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.scale = window.scale_factor();
+
         // The window's keys belong to the viewer as soon as it opens, so Space
         // and Escape work before anything has been clicked.
         if window.focused(cx).is_none() {
@@ -648,10 +699,20 @@ fn ratio_at(position: Point<Pixels>, surface: Bounds<Pixels>) -> f64 {
     f64::from((offset / width).clamp(0.0, 1.0))
 }
 
-/// Converts one frame into RGBA through the shared, banded converter.
-fn convert(frame: &VideoFrame, out: &mut Vec<u8>) -> Result<(u32, u32), String> {
-    lforge_media::pixel::frame_to_rgba(frame, out)
-        .ok_or_else(|| "the decoded frame has no usable planes".to_string())
+/// Converts one frame into RGBA at the output size, scaling in the same pass.
+fn convert(
+    frame: &VideoFrame,
+    out: &mut Vec<u8>,
+    output: Option<(u32, u32)>,
+) -> Result<(u32, u32), String> {
+    let target = output.unwrap_or((frame.width(), frame.height()));
+    lforge_media::pixel::frame_to_rgba_scaled(
+        frame,
+        out,
+        target,
+        lforge_media::pixel::DEFAULT_THREADS,
+    )
+    .ok_or_else(|| "the decoded frame has no usable planes".to_string())
 }
 
 /// Media time of the picture on screen.
@@ -708,6 +769,43 @@ fn drain_audio(sink: &dyn Sink, audio: &mut AudioTrack, pushed: &mut u64) -> boo
     audio.pending.is_empty() && sink.queued() < sink.capacity() / 2
 }
 
+/// How much of the source resolution the picture is produced at.
+///
+/// The canvas decides by default. `Original` and a pixel bound exist so an
+/// acceptance run can hold the output fixed; `LFORGE_BK2_OUTPUT` selects them
+/// (`original`, or a bound such as `720`), and anything else means auto.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum OutputPolicy {
+    Auto,
+    Original,
+    Bound(u32),
+}
+
+impl OutputPolicy {
+    fn from_env() -> Self {
+        match std::env::var("LFORGE_BK2_OUTPUT").ok().as_deref() {
+            Some("original") => Self::Original,
+            Some(value) => value.parse().map(Self::Bound).unwrap_or(Self::Auto),
+            None => Self::Auto,
+        }
+    }
+
+    /// Output size for a canvas, or `None` when the source size is kept.
+    fn size(self, width: u32, height: u32, canvas: Option<(u32, u32)>) -> Option<(u32, u32)> {
+        let native = (width, height);
+        let limit = match self {
+            Self::Original => return None,
+            Self::Auto => canvas.unwrap_or(native),
+            Self::Bound(bound) => {
+                let canvas = canvas.unwrap_or(native);
+                (canvas.0.min(bound), canvas.1.min(bound))
+            }
+        };
+        let size = lforge_media::pixel::canvas_size(width, height, limit);
+        if size == native { None } else { Some(size) }
+    }
+}
+
 /// One frame handed to the window, with what it cost to produce.
 struct Presented {
     index: u32,
@@ -720,6 +818,7 @@ fn present(
     movie: &mut Movie<'_>,
     frame: &mut VideoFrame,
     rgba: &mut Vec<u8>,
+    output: Option<(u32, u32)>,
     status: &mut Status,
     messages: &SyncSender<Message>,
 ) -> Result<Presented, String> {
@@ -729,7 +828,7 @@ fn present(
         .map_err(|error| error.to_string())?;
     let decode = started.elapsed();
     let started = Instant::now();
-    let (width, height) = convert(frame, rgba)?;
+    let (width, height) = convert(frame, rgba, output)?;
     let image = files::images::render_rgba(std::mem::take(rgba), width, height)?;
     let convert = started.elapsed();
     // A frame the queue cannot take is a presentation delay, and is counted.
@@ -749,6 +848,31 @@ fn present(
         decode,
         convert,
     })
+}
+
+/// Converts the frame already decoded at a new output size.
+///
+/// A canvas change must show something before the next frame is decoded, and
+/// while paused there is no next frame at all, so the held frame is converted
+/// again rather than advancing the movie.
+fn repaint(
+    frame: &VideoFrame,
+    rgba: &mut Vec<u8>,
+    output: Option<(u32, u32)>,
+    index: u32,
+    messages: &SyncSender<Message>,
+) -> Result<(), String> {
+    if frame.width() == 0 || frame.height() == 0 {
+        return Ok(());
+    }
+    let (width, height) = convert(frame, rgba, output)?;
+    let image = files::images::render_rgba(std::mem::take(rgba), width, height)?;
+    let _ = messages.try_send(Message::Frame(Box::new(FrameEvent {
+        image,
+        index,
+        alpha: frame.has_alpha(),
+    })));
+    Ok(())
 }
 
 fn run(
@@ -779,6 +903,10 @@ fn run(
         }
     };
     let info = movie.info().clone();
+    // Resolution policy: the canvas decides by default, and an override keeps a
+    // native or capped output for acceptance runs of a fixed size.
+    let policy = OutputPolicy::from_env();
+    let mut output = policy.size(info.width, info.height, None);
     log::debug!(
         "decoder {}",
         if lforge_bink2::is_available() {
@@ -844,7 +972,14 @@ fn run(
 
     // The opening picture is decoded without starting playback, so the window
     // shows the movie and stays silent until the transport is started.
-    if let Err(reason) = present(&mut movie, &mut frame, &mut rgba, &mut status, messages) {
+    if let Err(reason) = present(
+        &mut movie,
+        &mut frame,
+        &mut rgba,
+        output,
+        &mut status,
+        messages,
+    ) {
         log::error!("worker stopped: {reason}");
         let _ = messages.try_send(Message::Failed(reason));
         return;
@@ -914,6 +1049,27 @@ fn run(
                         sink.set_muted(muted);
                     }
                 }
+                Ok(Command::Canvas(width, height)) => {
+                    let wanted = policy.size(info.width, info.height, Some((width, height)));
+                    if wanted != output {
+                        output = wanted;
+                        if let Err(reason) =
+                            repaint(&frame, &mut rgba, output, status.frame, messages)
+                        {
+                            log::error!("worker stopped: {reason}");
+                            let _ = messages.try_send(Message::Failed(reason));
+                            return;
+                        }
+                        log::debug!(
+                            "canvas {}x{} -> output {:?} of {}x{}",
+                            width,
+                            height,
+                            output,
+                            info.width,
+                            info.height
+                        );
+                    }
+                }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     log::debug!("worker stopped: commands closed");
@@ -971,7 +1127,14 @@ fn run(
             }
             // While paused nothing else decodes, so the frame moved to is shown here.
             if status.transport != Transport::Playing {
-                match present(&mut movie, &mut frame, &mut rgba, &mut status, messages) {
+                match present(
+                    &mut movie,
+                    &mut frame,
+                    &mut rgba,
+                    output,
+                    &mut status,
+                    messages,
+                ) {
                     Ok(presented) => status.frame = presented.index,
                     Err(reason) => {
                         log::error!("worker stopped: {reason}");
@@ -1055,7 +1218,14 @@ fn run(
         }
         stalls = 0;
 
-        let presented = match present(&mut movie, &mut frame, &mut rgba, &mut status, messages) {
+        let presented = match present(
+            &mut movie,
+            &mut frame,
+            &mut rgba,
+            output,
+            &mut status,
+            messages,
+        ) {
             Ok(presented) => presented,
             Err(reason) => {
                 log::error!("worker stopped: {reason}");
@@ -1142,10 +1312,10 @@ mod tests {
     fn black_and_white_land_on_the_full_range_ends() {
         let mut rgba = Vec::new();
         let black = frame(&[16, 16, 16, 16], (128, 128));
-        convert(&black, &mut rgba).expect("converted");
+        convert(&black, &mut rgba, None).expect("converted");
         assert_eq!(&rgba[..4], &[0, 0, 0, 255]);
         let white = frame(&[235, 235, 235, 235], (128, 128));
-        convert(&white, &mut rgba).expect("converted");
+        convert(&white, &mut rgba, None).expect("converted");
         assert_eq!(&rgba[..4], &[255, 255, 255, 255]);
     }
 

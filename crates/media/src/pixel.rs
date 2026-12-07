@@ -221,7 +221,7 @@ impl Scale {
                 pixel[1] = color[1];
                 pixel[2] = color[2];
                 pixel[3] = match alpha {
-                    Some(plane) => average(plane, x0, x1, y0, y1) as u8,
+                    Some(plane) => average(plane, x0, x1, y0, y1),
                     None => 255,
                 };
             }
