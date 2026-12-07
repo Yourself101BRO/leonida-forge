@@ -336,7 +336,14 @@ pub fn open(
 }
 
 impl Render for VideoViewer {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The window's keys belong to the viewer as soon as it opens, so Space
+        // and Escape work before anything has been clicked.
+        if window.focused(cx).is_none() {
+            let focus = self.focus.clone();
+            window.defer(cx, move |window, cx| window.focus(&focus, cx));
+        }
+
         let base = div()
             .size_full()
             .flex()
