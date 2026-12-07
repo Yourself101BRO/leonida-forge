@@ -28,6 +28,15 @@ $flags = @(
 Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
 $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]0x1F
 
+# The video player needs a decoder library that is built separately. A staged
+# build turns it on; without one the release keeps the metadata-only view.
+if (-not $env:LFORGE_BINK2_ROOT) {
+    $staged = Join-Path $root 'third-party\bink2-win64'
+    if (Test-Path -LiteralPath (Join-Path $staged 'lib')) {
+        $env:LFORGE_BINK2_ROOT = $staged
+    }
+}
+
 cargo build --release --locked --target x86_64-pc-windows-msvc -p lforge-desktop -p lforge-cli -p lforge-world-viewer
 if ($LASTEXITCODE -ne 0) {
     throw 'release build failed'

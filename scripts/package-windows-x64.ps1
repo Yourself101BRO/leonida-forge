@@ -215,6 +215,21 @@ if (Test-Path -LiteralPath $stage) {
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
 Copy-Item -LiteralPath $desktop, $cli, $viewer, (Join-Path $root 'LICENSE.md') -Destination $stage
 Copy-Item -LiteralPath (Join-Path $root 'packaging\README.md') -Destination (Join-Path $stage 'README.md')
+
+# The decoder libraries ship beside the executables when a staged build exists.
+$decoderRoot = if ($env:LFORGE_BINK2_ROOT) {
+    $env:LFORGE_BINK2_ROOT
+} else {
+    Join-Path $root 'third-party\bink2-win64'
+}
+$decoderBin = Join-Path $decoderRoot 'bin'
+$decoderDlls = @()
+if (Test-Path -LiteralPath $decoderBin) {
+    $decoderDlls = @(Get-ChildItem -LiteralPath $decoderBin -Filter *.dll)
+    if ($decoderDlls.Count -gt 0) {
+        Copy-Item -Path (Join-Path $decoderBin '*.dll') -Destination $stage
+    }
+}
 $tree = cargo tree --locked --target x86_64-pc-windows-msvc --edges normal --prefix none -p lforge-desktop -p lforge-cli -p lforge-world-viewer
 if ($LASTEXITCODE -ne 0) {
     throw 'cargo tree failed'
@@ -234,6 +249,20 @@ $components = $componentIds |
     ForEach-Object { $byId[$_] } |
     Where-Object { $_.source }
 $notices = Get-ThirdPartyNotices $components
+if ($decoderDlls.Count -gt 0) {
+    $versions = ($decoderDlls | ForEach-Object { $_.Name }) -join ', '
+    $notices += @"
+
+## Bink video and audio decoder
+
+This package ships $versions, shared libraries built without modification from
+Librempeg (https://github.com/librempeg/librempeg) at commit
+347a3c467ecb806f2e15b60599fb19229ccec69f, used under the GNU Lesser General
+Public License version 2.1 or later. The complete corresponding source is that
+commit; scripts/build-bink2-win64.ps1 records the exact configuration that
+produces these files and Librempeg's own COPYING.LGPLv2.1 carries the licence.
+"@
+}
 [IO.File]::WriteAllText(
     (Join-Path $stage 'THIRD-PARTY-NOTICES.md'),
     $notices,

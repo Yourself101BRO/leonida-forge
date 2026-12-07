@@ -1,2 +1,6 @@
 /target
 /dist
+
+# A decoder library built from pinned source is staged, never committed.
+/third-party/bink2-win64/
+/third-party/bink2-src/

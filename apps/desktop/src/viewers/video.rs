@@ -507,9 +507,9 @@ fn frame_to_rgba(frame: &VideoFrame, out: &mut Vec<u8>) -> (u32, u32) {
                 }
                 let y = 298 * (i32::from(luma_row[column]) - 16);
                 let at = column * 4;
-                output[at] = clamp((y + red) >> 8);
-                output[at + 1] = clamp((y + green) >> 8);
-                output[at + 2] = clamp((y + blue) >> 8);
+                output[at] = clamp((y + red + 128) >> 8);
+                output[at + 1] = clamp((y + green + 128) >> 8);
+                output[at + 2] = clamp((y + blue + 128) >> 8);
                 output[at + 3] = alpha.map_or(255, |plane| plane.data[row * plane.stride + column]);
             }
         }
@@ -738,5 +738,93 @@ fn run(
             published = Instant::now();
             announce(&status);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lforge_bink2::Plane;
+
+    fn frame(luma: &[u8], chroma: (u8, u8)) -> VideoFrame {
+        let planes = vec![
+            Plane {
+                rows: 2,
+                stride: 2,
+                data: luma.to_vec(),
+            },
+            Plane {
+                rows: 1,
+                stride: 1,
+                data: vec![chroma.0],
+            },
+            Plane {
+                rows: 1,
+                stride: 1,
+                data: vec![chroma.1],
+            },
+        ];
+        VideoFrame::from_planes(2, 2, planes).expect("planes")
+    }
+
+    #[test]
+    fn black_and_white_land_on_the_full_range_ends() {
+        let mut rgba = Vec::new();
+        let black = frame(&[16, 16, 16, 16], (128, 128));
+        frame_to_rgba(&black, &mut rgba);
+        assert_eq!(&rgba[..4], &[0, 0, 0, 255]);
+        let white = frame(&[235, 235, 235, 235], (128, 128));
+        frame_to_rgba(&white, &mut rgba);
+        assert_eq!(&rgba[..4], &[255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn a_aspect_fit_keeps_the_picture_inside_the_surface() {
+        let (width, height) = fit(gpui::size(px(1000.), px(1000.)), 16.0 / 9.0);
+        assert!((width - 1000.0).abs() < 0.01);
+        assert!((height - 562.5).abs() < 0.01);
+        let (width, height) = fit(gpui::size(px(1000.), px(400.)), 16.0 / 9.0);
+        assert!((width - 711.11).abs() < 0.02);
+        assert!((height - 400.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn the_timeline_ratio_clamps_to_the_surface() {
+        let surface = Bounds {
+            origin: Point {
+                x: px(10.),
+                y: px(0.),
+            },
+            size: gpui::size(px(200.), px(20.)),
+        };
+        assert!(
+            (ratio_at(
+                Point {
+                    x: px(110.),
+                    y: px(5.)
+                },
+                surface
+            ) - 0.5)
+                .abs()
+                < 1e-9
+        );
+        assert!(
+            ratio_at(
+                Point {
+                    x: px(0.),
+                    y: px(5.)
+                },
+                surface
+            ) == 0.0
+        );
+        assert!(
+            ratio_at(
+                Point {
+                    x: px(400.),
+                    y: px(5.)
+                },
+                surface
+            ) == 1.0
+        );
     }
 }

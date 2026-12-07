@@ -74,6 +74,25 @@ pub struct VideoFrame {
 }
 
 impl VideoFrame {
+    /// Builds a frame from already packed planes, which lets a consumer be
+    /// tested without a decoder: luma, then the two chroma planes, then alpha.
+    pub fn from_planes(width: u32, height: u32, planes: Vec<Plane>) -> Option<Self> {
+        if width == 0 || height == 0 || !(3..=4).contains(&planes.len()) {
+            return None;
+        }
+        let mut frame = Self {
+            width,
+            height,
+            has_alpha: planes.len() == 4,
+            planes: Default::default(),
+            count: planes.len(),
+        };
+        for (index, plane) in planes.into_iter().enumerate() {
+            frame.planes[index] = plane;
+        }
+        Some(frame)
+    }
+
     pub fn width(&self) -> u32 {
         self.width
     }

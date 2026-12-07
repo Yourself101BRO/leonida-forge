@@ -44,6 +44,27 @@ The CLI alone has no Windows-only dependency:
 cargo build --release -p lforge-cli
 ```
 
+### Video decoding
+
+Playing BK2 movies needs a decoder library that is built separately from this
+repository and is not committed. Without it the crate compiles a backend that
+reports the decoder as unavailable and the desktop shows the structural view of
+a movie instead of the player.
+
+```powershell
+# Once: build the library from source at the pinned commit, staged under
+# third-party\bink2-win64 (ignored by git).
+scripts\build-bink2-win64.ps1 -Source <path to the pinned checkout>
+
+# Afterwards the release scripts find the staged build by themselves.
+scripts\build-windows-x64.ps1
+```
+
+The library is also needed for a local desktop build; point `LFORGE_BINK2_ROOT`
+at the staged directory before `cargo build`. The build script records the exact
+configuration, and the package ships the shared libraries beside the
+executables together with the licence notice.
+
 ## Testing
 
 `cargo test --workspace` is the regular suite and what CI runs. It needs no game
@@ -301,7 +322,9 @@ A result card is shown only when the export took at least a second or wrote at l
 ## Media view
 
 Double-click a Bink2 video (`.bk2`) or an ADAT audio entry to open its media view.
-For KB2 the view reports the variant, frame count, dimensions, frame rate, duration, audio track count and track sample rates.
+For KB2 a build with a decoder opens the video player instead; a build without
+one shows this view, which reports the variant, frame count, dimensions, frame
+rate, duration, audio track count and track sample rates.
 For ADAT it reports the variant, the stream, packet and data-block counts, the sample rates, the codec bytes and the packet-framing check.
 Fields whose meaning is not established stay hexadecimal and carry `(meaning unknown)`.
 
@@ -314,9 +337,36 @@ The output rate is the one the device reports. When a stream's rate differs from
 Playback uses only the packets the container holds: no sample is synthesised and no stream bank is decoded ahead of the queue.
 **Export WAV…** decodes the selected stream from its first packet and writes it at the stream's own rate as signed 16-bit PCM, whatever the device is doing; the chosen destination appears only once the last frame has been written.
 
-Video playback is not implemented: the view says so, and no frame is decoded.
+Video playback is described below under **Video player**, and a build without a
+decoder keeps the structural view: the view says so, and no frame is decoded.
 **Open in Binary Inspector** shows the same payload as bytes, and **Save As…** writes it out.
 The payload is read on a background thread, bounded to 1 GiB; a larger entry keeps the Binary Inspector path and the view says so. Closing the window cancels the read.
+
+## Video player
+
+A BK2 entry opens in a video window when the build carries a decoder.
+The window shows the picture at its own aspect ratio and keeps the transport in
+one row: play and pause, restart, a timeline that seeks on click and drag,
+elapsed and total time, and one button per audio track.
+The status line names the picture size, frame count, frame rate, track count,
+the decoder version, the entry size, the audio device, and any late frames or
+decode errors.
+
+Decoding, audio output and pacing run on one worker that owns the session and
+the device; the window only sends commands and renders the newest frame.
+A seek restarts the decoder at the closest frame that decodes on its own and
+discards the frames needed to rebuild the reference state.
+The presentation clock follows the audio device while it consumes samples and
+the monotonic clock otherwise; video that cannot keep up is counted as late and
+never back-pressures audio.
+Playback needs no temporary file and no export step; the payload is read once,
+bounded to 400 MiB, and closing the window stops the worker, joins it and
+releases the device.
+
+Frames are converted from limited range BT.601 to full range RGBA because the
+payloads store that matrix, and an alpha-carrying payload keeps its alpha plane.
+**Save As…** and **Open in Binary Inspector** are available from the explorer
+for the same entry.
 
 ## Search
 
