@@ -930,6 +930,22 @@ fn run(
             {
                 sink.set_playing(true);
             }
+            // A seek out of the end is a position the transport can resume from.
+            if status.transport == Transport::Ended {
+                status.transport = Transport::Paused;
+            }
+            // While paused nothing else decodes, so the frame moved to is shown here.
+            if status.transport != Transport::Playing {
+                match present(&mut movie, &mut frame, &mut rgba, &mut status, messages) {
+                    Ok(index) => status.frame = index,
+                    Err(reason) => {
+                        status.errors += 1;
+                        announce(&status);
+                        let _ = messages.try_send(Message::Failed(reason));
+                        return;
+                    }
+                }
+            }
             announce(&status);
             published = Instant::now();
             continue;
