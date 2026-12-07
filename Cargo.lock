@@ -2862,6 +2862,7 @@ dependencies = [
 name = "lforge-media"
 version = "0.1.0"
 dependencies = [
+ "lforge-bink2",
  "lforge-rage9",
  "log",
  "symphonia-core",

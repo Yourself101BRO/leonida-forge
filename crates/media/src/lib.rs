@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use lforge_rage9::adat;
 
+pub mod bink;
 mod opus;
 mod resample;
 pub mod wav;
