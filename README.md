@@ -352,8 +352,7 @@ The window shows the picture at its own aspect ratio and keeps the transport in
 one row: play and pause, restart, a timeline that seeks on click and drag,
 elapsed and total time, and one button per audio track.
 The status line names the picture size, frame count, frame rate, track count,
-the decoder version, the entry size, the audio device, and any late frames or
-decode errors.
+the entry size, the audio device, and any late frames or decode errors.
 
 Decoding, audio output and pacing run on one worker that owns the session and
 the device; the window only sends commands and renders the newest frame.

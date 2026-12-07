@@ -55,7 +55,6 @@ struct Status {
     tracks: usize,
     selected: usize,
     device: String,
-    decoder: String,
     late: u64,
     errors: u64,
 }
@@ -449,13 +448,12 @@ impl Render for VideoViewer {
                     .collect();
 
                 let info_line = format!(
-                    "{}×{}  │  {} frames  │  {:.0} fps  │  {} tracks  │  {}",
+                    "{}×{}  │  {} frames  │  {:.0} fps  │  {} tracks",
                     info.width,
                     info.height,
                     status.total,
                     info.rate.unwrap_or(0.0),
-                    status.tracks,
-                    status.decoder
+                    status.tracks
                 );
 
                 base.child(
@@ -777,11 +775,14 @@ fn run(
         }
     };
     let info = movie.info().clone();
-    let decoder = if lforge_bink2::is_available() {
-        format!("Bink {}", lforge_bink2::version())
-    } else {
-        "Bink decoder unavailable".to_string()
-    };
+    log::debug!(
+        "decoder {}",
+        if lforge_bink2::is_available() {
+            lforge_bink2::version()
+        } else {
+            "unavailable".to_string()
+        }
+    );
 
     let mut sink: Option<Box<dyn Sink>> = None;
     let mut resampler: Option<Resampler> = None;
@@ -812,7 +813,6 @@ fn run(
             .as_ref()
             .map(|sink| sink.name().to_string())
             .unwrap_or_default(),
-        decoder,
         late: 0,
         errors: 0,
     };
