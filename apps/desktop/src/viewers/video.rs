@@ -694,14 +694,17 @@ impl Clock {
     }
 
     fn read(&self, sink: Option<&dyn Sink>) -> Duration {
-        match sink {
-            Some(sink) => {
-                let rate = f64::from(sink.rate()).max(1.0);
-                let played = sink.played().saturating_sub(self.played_base) as f64 / rate;
-                self.time_base + Duration::from_secs_f64(played)
-            }
-            None => self.time_base + self.wall_base.elapsed(),
+        let elapsed = self.time_base + self.wall_base.elapsed();
+        let Some(sink) = sink else { return elapsed };
+        // A device with nothing left to play cannot advance the clock. The end
+        // of a movie, or a stopped device, would otherwise hold the last frames
+        // forever; the monotonic clock carries them instead.
+        if sink.queued() == 0 {
+            return elapsed;
         }
+        let rate = f64::from(sink.rate()).max(1.0);
+        let played = sink.played().saturating_sub(self.played_base) as f64 / rate;
+        self.time_base + Duration::from_secs_f64(played)
     }
 }
 
@@ -828,10 +831,13 @@ fn run(
     let mut audio_cursor = 0u32;
     let mut pushed_frames = 0u64;
     let mut published = Instant::now();
+    let mut stalls = 0u64;
+    let mut last_transport = Transport::Paused;
 
     // The opening picture is decoded without starting playback, so the window
     // shows the movie and stays silent until the transport is started.
     if let Err(reason) = present(&mut movie, &mut frame, &mut rgba, &mut status, messages) {
+        log::error!("worker stopped: {reason}");
         let _ = messages.try_send(Message::Failed(reason));
         return;
     }
@@ -839,6 +845,7 @@ fn run(
 
     loop {
         if cancel.load(Ordering::Relaxed) {
+            log::debug!("worker stopped: cancelled");
             return;
         }
         let mut seek_to: Option<f64> = None;
@@ -900,8 +907,21 @@ fn run(
                     }
                 }
                 Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => return,
+                Err(TryRecvError::Disconnected) => {
+                    log::debug!("worker stopped: commands closed");
+                    return;
+                }
             }
+        }
+
+        if status.transport != last_transport {
+            log::debug!(
+                "transport {:?} -> {:?} at frame {}",
+                last_transport,
+                status.transport,
+                status.frame
+            );
+            last_transport = status.transport;
         }
 
         if let Some(ratio) = seek_to {
@@ -910,6 +930,7 @@ fn run(
             match movie.seek(target, &mut scratch) {
                 Ok(target) => status.frame = target,
                 Err(reason) => {
+                    log::error!("worker stopped: seek {reason}");
                     status.errors += 1;
                     announce(&status);
                     let _ = messages.try_send(Message::Failed(reason.to_string()));
@@ -939,6 +960,7 @@ fn run(
                 match present(&mut movie, &mut frame, &mut rgba, &mut status, messages) {
                     Ok(index) => status.frame = index,
                     Err(reason) => {
+                        log::error!("worker stopped: {reason}");
                         status.errors += 1;
                         announce(&status);
                         let _ = messages.try_send(Message::Failed(reason));
@@ -1004,11 +1026,23 @@ fn run(
         let due = info.time_of(index);
         let now = clock.read(sink.as_deref());
         if due > now + Duration::from_millis(2) {
+            stalls += 1;
+            if stalls.is_multiple_of(200) {
+                log::debug!(
+                    "waiting: index={index} due={:.3} now={:.3} played={} queued={}",
+                    due.as_secs_f64(),
+                    now.as_secs_f64(),
+                    sink.as_deref().map_or(0, |sink| sink.played()),
+                    sink.as_deref().map_or(0, |sink| sink.queued())
+                );
+            }
             std::thread::sleep((due - now).min(Duration::from_millis(20)));
             continue;
         }
+        stalls = 0;
 
         if let Err(reason) = present(&mut movie, &mut frame, &mut rgba, &mut status, messages) {
+            log::error!("worker stopped: {reason}");
             status.errors += 1;
             announce(&status);
             let _ = messages.try_send(Message::Failed(reason));
@@ -1029,7 +1063,7 @@ fn run(
         if index % 150 == 0
             && let Some(sink) = sink.as_deref()
         {
-            log::info!(
+            log::debug!(
                 "audio pushed={} played={} queued={} track={} device={} seconds={:.2}",
                 pushed_frames,
                 sink.played(),
