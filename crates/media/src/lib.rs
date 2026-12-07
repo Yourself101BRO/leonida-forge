@@ -12,6 +12,7 @@ use lforge_rage9::adat;
 
 pub mod bink;
 mod opus;
+pub mod pixel;
 mod resample;
 pub mod wav;
 

@@ -30,7 +30,14 @@ use crate::files::{self, Access};
 use crate::ui;
 use crate::ui::theme;
 
-/// The largest payload the player reads. The corpus maximum is under this.
+/// The largest payload the player will hold in memory.
+///
+/// The movie is read whole because the container's frame index is consulted at
+/// arbitrary offsets while decoding and seeking, and the decoder session borrows
+/// that buffer for its lifetime. The limit is therefore a memory budget, not a
+/// format limit: the corpus maximum is 373,705,456 bytes (356 MiB), and a larger
+/// entry is refused with its size rather than truncated. Raising it needs the
+/// streaming work described in the notes, not a bigger number.
 const MAX_MOVIE_BYTES: u64 = 400 << 20;
 /// How often a status is published while nothing else changes.
 const PUBLISH_INTERVAL: Duration = Duration::from_millis(100);
@@ -121,6 +128,9 @@ pub struct VideoViewer {
     volume: f32,
     muted: bool,
     fullscreen: bool,
+    /// Frames applied since the last throughput report.
+    applied: u32,
+    applied_since: Instant,
     _ticker: Task<()>,
 }
 
@@ -175,6 +185,8 @@ impl VideoViewer {
             volume: 1.0,
             muted: false,
             fullscreen: false,
+            applied: 0,
+            applied_since: Instant::now(),
             _ticker: poll,
         }
     }
@@ -202,6 +214,17 @@ impl VideoViewer {
         if changed {
             cx.notify();
         }
+        if self.applied > 0 && self.applied_since.elapsed() >= Duration::from_secs(5) {
+            let seconds = self.applied_since.elapsed().as_secs_f64();
+            log::debug!(
+                "ui applied {} frames in {:.2}s ({:.1} fps)",
+                self.applied,
+                seconds,
+                f64::from(self.applied) / seconds
+            );
+            self.applied = 0;
+            self.applied_since = Instant::now();
+        }
         !disconnected
     }
 
@@ -217,6 +240,7 @@ impl VideoViewer {
                 };
             }
             Message::Frame(event) => {
+                self.applied = self.applied.saturating_add(1);
                 if let State::Ready {
                     frame: shown,
                     status,
@@ -624,52 +648,10 @@ fn ratio_at(position: Point<Pixels>, surface: Bounds<Pixels>) -> f64 {
     f64::from((offset / width).clamp(0.0, 1.0))
 }
 
-/// Converts one limited range BT.601 4:2:0 frame to RGBA, packed to the visible
-/// width. The alpha plane of a payload that carries one is kept.
-///
-/// Integer coefficients keep the conversion off the float units: chroma is
-/// resolved once per 2×2 group, which is where half the work goes at 1080p.
-fn frame_to_rgba(frame: &VideoFrame, out: &mut Vec<u8>) -> (u32, u32) {
-    let width = frame.width() as usize;
-    let height = frame.height() as usize;
-    let planes = frame.planes();
-    if planes.len() < 3 || width == 0 || height == 0 {
-        out.clear();
-        return (0, 0);
-    }
-    let (luma, chroma_u, chroma_v) = (&planes[0], &planes[1], &planes[2]);
-    let alpha = planes.get(3);
-    out.clear();
-    out.resize(width * height * 4, 0);
-    for row in 0..height {
-        let luma_row = &luma.data[row * luma.stride..row * luma.stride + width];
-        let chroma_row = row / 2;
-        let output = &mut out[row * width * 4..(row + 1) * width * 4];
-        for group in 0..width.div_ceil(2) {
-            let u = i32::from(chroma_u.data[chroma_row * chroma_u.stride + group]) - 128;
-            let v = i32::from(chroma_v.data[chroma_row * chroma_v.stride + group]) - 128;
-            let red = 409 * v;
-            let green = -100 * u - 208 * v;
-            let blue = 516 * u;
-            for half in 0..2 {
-                let column = group * 2 + half;
-                if column >= width {
-                    break;
-                }
-                let y = 298 * (i32::from(luma_row[column]) - 16);
-                let at = column * 4;
-                output[at] = clamp((y + red + 128) >> 8);
-                output[at + 1] = clamp((y + green + 128) >> 8);
-                output[at + 2] = clamp((y + blue + 128) >> 8);
-                output[at + 3] = alpha.map_or(255, |plane| plane.data[row * plane.stride + column]);
-            }
-        }
-    }
-    (width as u32, height as u32)
-}
-
-fn clamp(value: i32) -> u8 {
-    value.clamp(0, 255) as u8
+/// Converts one frame into RGBA through the shared, banded converter.
+fn convert(frame: &VideoFrame, out: &mut Vec<u8>) -> Result<(u32, u32), String> {
+    lforge_media::pixel::frame_to_rgba(frame, out)
+        .ok_or_else(|| "the decoded frame has no usable planes".to_string())
 }
 
 /// Media time of the picture on screen.
@@ -726,6 +708,13 @@ fn drain_audio(sink: &dyn Sink, audio: &mut AudioTrack, pushed: &mut u64) -> boo
     audio.pending.is_empty() && sink.queued() < sink.capacity() / 2
 }
 
+/// One frame handed to the window, with what it cost to produce.
+struct Presented {
+    index: u32,
+    decode: Duration,
+    convert: Duration,
+}
+
 /// Decodes the next frame, converts it and hands it to the window.
 fn present(
     movie: &mut Movie<'_>,
@@ -733,12 +722,16 @@ fn present(
     rgba: &mut Vec<u8>,
     status: &mut Status,
     messages: &SyncSender<Message>,
-) -> Result<u32, String> {
+) -> Result<Presented, String> {
+    let started = Instant::now();
     let index = movie
         .decode_next(frame)
         .map_err(|error| error.to_string())?;
-    let (width, height) = frame_to_rgba(frame, rgba);
+    let decode = started.elapsed();
+    let started = Instant::now();
+    let (width, height) = convert(frame, rgba)?;
     let image = files::images::render_rgba(std::mem::take(rgba), width, height)?;
+    let convert = started.elapsed();
     // A frame the queue cannot take is a presentation delay, and is counted.
     if messages
         .try_send(Message::Frame(Box::new(FrameEvent {
@@ -751,7 +744,11 @@ fn present(
         status.late += 1;
     }
     status.frame = index;
-    Ok(index)
+    Ok(Presented {
+        index,
+        decode,
+        convert,
+    })
 }
 
 fn run(
@@ -839,6 +836,9 @@ fn run(
     let mut pushed_frames = 0u64;
     let mut published = Instant::now();
     let mut stalls = 0u64;
+    let mut decode_total = Duration::ZERO;
+    let mut convert_total = Duration::ZERO;
+    let mut staged = 0u32;
     let mut last_transport = status.transport;
     let mut last_selected = status.selected;
 
@@ -972,7 +972,7 @@ fn run(
             // While paused nothing else decodes, so the frame moved to is shown here.
             if status.transport != Transport::Playing {
                 match present(&mut movie, &mut frame, &mut rgba, &mut status, messages) {
-                    Ok(index) => status.frame = index,
+                    Ok(presented) => status.frame = presented.index,
                     Err(reason) => {
                         log::error!("worker stopped: {reason}");
                         status.errors += 1;
@@ -1055,13 +1055,19 @@ fn run(
         }
         stalls = 0;
 
-        if let Err(reason) = present(&mut movie, &mut frame, &mut rgba, &mut status, messages) {
-            log::error!("worker stopped: {reason}");
-            status.errors += 1;
-            announce(&status);
-            let _ = messages.try_send(Message::Failed(reason));
-            return;
-        }
+        let presented = match present(&mut movie, &mut frame, &mut rgba, &mut status, messages) {
+            Ok(presented) => presented,
+            Err(reason) => {
+                log::error!("worker stopped: {reason}");
+                status.errors += 1;
+                announce(&status);
+                let _ = messages.try_send(Message::Failed(reason));
+                return;
+            }
+        };
+        decode_total += presented.decode;
+        convert_total += presented.convert;
+        staged = staged.saturating_add(1);
         let shown = clock.read(sink.as_deref());
         if shown > due + LATE_TOLERANCE {
             status.late += 1;
@@ -1073,6 +1079,19 @@ fn run(
                 drift * 1000.0,
                 status.late
             );
+        }
+        // Decode and conversion share the worker thread, so their cost is the
+        // worker's own throughput; what the window paints is counted separately.
+        if staged >= 150 {
+            let count = f64::from(staged);
+            log::debug!(
+                "stage decode_ms={:.2} convert_ms={:.2} over {staged} frames",
+                decode_total.as_secs_f64() * 1000.0 / count,
+                convert_total.as_secs_f64() * 1000.0 / count
+            );
+            decode_total = Duration::ZERO;
+            convert_total = Duration::ZERO;
+            staged = 0;
         }
         if index % 150 == 0
             && let Some(sink) = sink.as_deref()
@@ -1123,10 +1142,10 @@ mod tests {
     fn black_and_white_land_on_the_full_range_ends() {
         let mut rgba = Vec::new();
         let black = frame(&[16, 16, 16, 16], (128, 128));
-        frame_to_rgba(&black, &mut rgba);
+        convert(&black, &mut rgba).expect("converted");
         assert_eq!(&rgba[..4], &[0, 0, 0, 255]);
         let white = frame(&[235, 235, 235, 235], (128, 128));
-        frame_to_rgba(&white, &mut rgba);
+        convert(&white, &mut rgba).expect("converted");
         assert_eq!(&rgba[..4], &[255, 255, 255, 255]);
     }
 
