@@ -47,3 +47,17 @@ cargo build --release --locked --target x86_64-pc-windows-msvc -p lforge-desktop
 if ($LASTEXITCODE -ne 0) {
     throw 'release build failed'
 }
+
+# Cargo can reuse a stub artifact when the decoder tree or the environment
+# changes under the same target directory, so the linked imports are what
+# decides whether this build carries the decoder.
+. (Join-Path $PSScriptRoot 'pe-image.ps1')
+$desktop = Join-Path $root 'target\x86_64-pc-windows-msvc\release\leonida-forge.exe'
+$image = Get-PeImage $desktop
+$decoderImports = @(Get-DecoderImports $image)
+if ($RequireDecoder -and $decoderImports.Count -eq 0) {
+    throw "the build produced a decoder-free binary ($desktop): LFORGE_BINK2_ROOT was set, so the artifacts are stale; run cargo clean -p lforge-bink2 and build again"
+}
+if (-not $RequireDecoder -and $decoderImports.Count -gt 0) {
+    Write-Host ("decoder: " + ($decoderImports -join ', '))
+}
