@@ -42,6 +42,8 @@ pub struct VideoConfig {
     pub codec_tag: [u8; 4],
     /// The header word at `+0x24`.
     pub extradata: [u8; 4],
+    /// Threads the decoder may use; one keeps decoding on the calling thread.
+    pub threads: usize,
 }
 
 /// Header fields a Bink audio decoder needs before the first packet.
@@ -141,6 +143,7 @@ mod sys {
             codec_tag: u32,
             extradata: *const u8,
             extradata_size: c_int,
+            threads: c_int,
             out: *mut *mut c_void,
             err: *mut c_char,
             cap: c_int,
@@ -187,6 +190,7 @@ mod sys {
             _: c_int,
             _: u32,
             _: *const u8,
+            _: c_int,
             _: c_int,
             _: *mut *mut c_void,
             _: *mut c_char,
@@ -290,6 +294,7 @@ impl VideoDecoder {
                 tag(config.codec_tag),
                 config.extradata.as_ptr(),
                 config.extradata.len() as c_int,
+                config.threads.max(1) as c_int,
                 &mut handle,
                 message.as_mut_ptr(),
                 ERROR_CAPACITY as c_int,

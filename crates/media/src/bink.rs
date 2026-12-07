@@ -99,6 +99,8 @@ pub struct Movie<'a> {
     audio_scratch: lforge_bink2::AudioFrame,
     /// Index the decoder is positioned to produce next.
     next: u32,
+    /// Threads the video decoder was opened with, reused when it is reset.
+    threads: usize,
 }
 
 impl<'a> Movie<'a> {
@@ -107,6 +109,18 @@ impl<'a> Movie<'a> {
     /// An audio track whose decoder cannot open is kept as `None` so the video
     /// still plays; [`Movie::audio_unavailable`] reports which ones.
     pub fn open(bytes: &'a [u8], limits: &Limits) -> Result<Self, Error> {
+        Self::open_with_threads(bytes, limits, 1)
+    }
+
+    /// Opens the movie with an explicit limit on decoder threads.
+    ///
+    /// The Bink decoder is asked for `threads` and uses what it supports; one
+    /// keeps decoding on the calling thread.
+    pub fn open_with_threads(
+        bytes: &'a [u8],
+        limits: &Limits,
+        threads: usize,
+    ) -> Result<Self, Error> {
         let container = Container::parse(bytes, limits)?;
         let header = container.header();
         let video = VideoDecoder::open(&VideoConfig {
@@ -114,6 +128,7 @@ impl<'a> Movie<'a> {
             height: header.height,
             codec_tag: header.codec_tag,
             extradata: header.extradata,
+            threads,
         })?;
         let mut audio = Vec::with_capacity(container.audio_tracks().len());
         for track in container.audio_tracks() {
@@ -140,6 +155,7 @@ impl<'a> Movie<'a> {
             audio,
             audio_scratch: lforge_bink2::AudioFrame::default(),
             next: 0,
+            threads,
         })
     }
 
@@ -210,6 +226,7 @@ impl<'a> Movie<'a> {
             height: header.height,
             codec_tag: header.codec_tag,
             extradata: header.extradata,
+            threads: self.threads,
         })?;
         self.next = 0;
         Ok(())

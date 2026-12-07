@@ -43,7 +43,8 @@ const char *lforge_bink_version(void) {
 
 static int open_decoder(AVCodecContext **out, const char *name, int width,
                         int height, unsigned codec_tag, const unsigned char *extradata,
-                        int extradata_size, int sample_rate, int channels, char *err, int cap) {
+                        int extradata_size, int sample_rate, int channels, int threads,
+                        char *err, int cap) {
     const AVCodec *codec = avcodec_find_decoder_by_name(name);
     if (!codec)
         return AVERROR_DECODER_NOT_FOUND;
@@ -70,8 +71,11 @@ static int open_decoder(AVCodecContext **out, const char *name, int width,
         memcpy(ctx->extradata, extradata, (size_t)extradata_size);
         ctx->extradata_size = extradata_size;
     }
-    // Decoding stays on the caller's thread; concurrency is the caller's.
-    ctx->thread_count = 1;
+    // A decoder that supports threading decides how much it can use; the
+    // caller chooses the limit, and one means the caller's own thread.
+    ctx->thread_count = threads > 0 ? threads : 1;
+    if (ctx->thread_count > 1)
+        ctx->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
     int ret = avcodec_open2(ctx, codec, NULL);
     if (ret < 0) {
         set_error(err, cap, ret);
@@ -84,12 +88,12 @@ static int open_decoder(AVCodecContext **out, const char *name, int width,
 
 int lforge_bink_video_open(int width, int height, unsigned codec_tag,
                            const unsigned char *extradata, int extradata_size,
-                           void **out, char *err, int cap) {
+                           int threads, void **out, char *err, int cap) {
     struct lforge_bink_video *self = calloc(1, sizeof(*self));
     if (!self)
         return AVERROR(ENOMEM);
     int ret = open_decoder(&self->ctx, "binkvideo2", width, height, codec_tag,
-                           extradata, extradata_size, 0, 0, err, cap);
+                           extradata, extradata_size, 0, 0, threads, err, cap);
     if (ret < 0) {
         free(self);
         return ret;
@@ -157,7 +161,7 @@ int lforge_bink_audio_open(int dct, int sample_rate, int channels, unsigned code
         return AVERROR(ENOMEM);
     const char *name = dct ? "binkaudio_dct" : "binkaudio_rdft";
     int ret = open_decoder(&self->ctx, name, 0, 0, codec_tag, extradata, extradata_size,
-                           sample_rate, channels, err, cap);
+                           sample_rate, channels, 1, err, cap);
     if (ret < 0) {
         free(self);
         return ret;
