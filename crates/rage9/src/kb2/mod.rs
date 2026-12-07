@@ -14,6 +14,10 @@
 #[cfg(test)]
 mod tests;
 
+mod container;
+
+pub use container::{AudioTrack, Container, FrameParts, Header};
+
 use std::fmt;
 
 pub const MAGIC_J: [u8; 4] = *b"KB2j";
