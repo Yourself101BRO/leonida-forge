@@ -18,6 +18,41 @@ pub fn rgba_len(width: u32, height: u32) -> usize {
     width as usize * height as usize * 4
 }
 
+/// Output size for a source drawn into a canvas of `canvas` physical pixels.
+///
+/// `s = min(1, Cw / Vw, Ch / Vh)` keeps the aspect ratio and never enlarges:
+/// a canvas larger than the picture leaves the picture at its native size and
+/// the presentation path scales it up. Rounding is half away from zero and the
+/// result is at least one pixel for a non-empty canvas, so a tiny window still
+/// produces a valid image.
+pub fn canvas_size(width: u32, height: u32, canvas: (u32, u32)) -> (u32, u32) {
+    if width == 0 || height == 0 {
+        return (0, 0);
+    }
+    let (canvas_w, canvas_h) = canvas;
+    if canvas_w == 0 || canvas_h == 0 {
+        return (width, height);
+    }
+    if canvas_w >= width && canvas_h >= height {
+        return (width, height);
+    }
+    // `canvas_w / width` against `canvas_h / height`, cross multiplied so the
+    // binding limit is decided exactly.
+    let width_binds =
+        u64::from(canvas_w) * u64::from(height) <= u64::from(canvas_h) * u64::from(width);
+    if width_binds {
+        let scaled =
+            (u64::from(height) * u64::from(canvas_w) + u64::from(width) / 2) / u64::from(width);
+        let out = u32::try_from(scaled).unwrap_or(1).max(1);
+        (canvas_w.max(1), out.min(height))
+    } else {
+        let scaled =
+            (u64::from(width) * u64::from(canvas_h) + u64::from(height) / 2) / u64::from(height);
+        let out = u32::try_from(scaled).unwrap_or(1).max(1);
+        (out.min(width), canvas_h.max(1))
+    }
+}
+
 /// Converts a frame into `out` across the default number of bands.
 pub fn frame_to_rgba(frame: &VideoFrame, out: &mut Vec<u8>) -> Option<(u32, u32)> {
     frame_to_rgba_with(frame, out, DEFAULT_THREADS)
@@ -29,7 +64,6 @@ pub fn frame_to_rgba(frame: &VideoFrame, out: &mut Vec<u8>) -> Option<(u32, u32)
 /// loop needs no checks: a plane shorter than its stride and height is refused
 /// rather than read past. Padding beyond the width is ignored. A payload with
 /// an alpha plane keeps it; one without gets an opaque alpha.
-#[allow(clippy::uninit_vec)] // the length is set before the write, which fills it
 pub fn frame_to_rgba_with(
     frame: &VideoFrame,
     out: &mut Vec<u8>,
@@ -59,15 +93,12 @@ pub fn frame_to_rgba_with(
         return None;
     }
 
-    // Every byte below is written before the buffer is read, so the frame is
-    // only given a length, never zero filled: a memset of 33 MiB at 4K would be
-    // milliseconds on the critical path.
+    // A `Vec` of length is a `Vec` of initialised bytes, so the buffer is
+    // initialised here rather than handed out uninitialised and trusted to be
+    // overwritten. The cost is one memset of the output, which canvas-sized
+    // output keeps small; correctness of the type does not depend on the loop.
     out.clear();
-    let len = rgba_len(width as u32, height as u32);
-    out.reserve(len);
-    // SAFETY: the band loop fills `out` completely, each band covering a
-    // disjoint run of whole rows whose bytes are all assigned.
-    unsafe { out.set_len(len) };
+    out.resize(rgba_len(width as u32, height as u32), 0);
 
     let stride = width * 4;
     let band = height.div_ceil(threads.max(1)).max(1);
@@ -87,6 +118,154 @@ pub fn frame_to_rgba_with(
     Some((width as u32, height as u32))
 }
 
+/// Converts a frame into `out` at `target` size in one pass.
+///
+/// When the target matches the source this is the plain conversion; otherwise
+/// each output pixel averages the source rectangle it covers, plane by plane,
+/// before the colour maths runs. Downscaling the planes rather than the packed
+/// RGBA keeps the work proportional to the output, and averaging is a filtered
+/// downscale rather than a nearest-neighbour pick.
+pub fn frame_to_rgba_scaled(
+    frame: &VideoFrame,
+    out: &mut Vec<u8>,
+    target: (u32, u32),
+    threads: usize,
+) -> Option<(u32, u32)> {
+    let (target_w, target_h) = (target.0 as usize, target.1 as usize);
+    if target_w == 0 || target_h == 0 {
+        return None;
+    }
+    if target.0 == frame.width() && target.1 == frame.height() {
+        return frame_to_rgba_with(frame, out, threads);
+    }
+    let width = frame.width() as usize;
+    let height = frame.height() as usize;
+    let planes = frame.planes();
+    if planes.len() < 3 || width == 0 || height == 0 {
+        return None;
+    }
+    let (luma, chroma_u, chroma_v) = (&planes[0], &planes[1], &planes[2]);
+    let alpha = planes.get(3);
+    let chroma_width = width.div_ceil(2);
+    let chroma_height = height.div_ceil(2);
+    if luma.stride < width || luma.data.len() < luma.stride * height {
+        return None;
+    }
+    for plane in [chroma_u, chroma_v] {
+        if plane.stride < chroma_width || plane.data.len() < plane.stride * chroma_height {
+            return None;
+        }
+    }
+    if let Some(alpha) = alpha
+        && (alpha.stride < width || alpha.data.len() < alpha.stride * height)
+    {
+        return None;
+    }
+
+    out.clear();
+    out.resize(rgba_len(target.0, target.1), 0);
+
+    let stride = target_w * 4;
+    let band = target_h.div_ceil(threads.max(1)).max(1);
+    let scale = Scale {
+        width,
+        height,
+        target_w,
+        target_h,
+    };
+    if band >= target_h {
+        scale.rows(frame, out, 0);
+        return Some(target);
+    }
+    let mut start = 0usize;
+    std::thread::scope(|scope| {
+        for rows in out.chunks_mut(band * stride) {
+            let count = rows.len() / stride;
+            let frame = &*frame;
+            scope.spawn(move || scale.rows(frame, rows, start));
+            start += count;
+        }
+    });
+    Some(target)
+}
+
+#[derive(Clone, Copy)]
+struct Scale {
+    width: usize,
+    height: usize,
+    target_w: usize,
+    target_h: usize,
+}
+
+impl Scale {
+    /// Writes the output rows held by `out`, the first of which is `start`.
+    fn rows(&self, frame: &VideoFrame, out: &mut [u8], start: usize) {
+        let planes = frame.planes();
+        let (luma, chroma_u, chroma_v) = (&planes[0], &planes[1], &planes[2]);
+        let alpha = planes.get(3);
+        let stride = self.target_w * 4;
+        for (local, output) in out.chunks_mut(stride).enumerate() {
+            let row = start + local;
+            let (y0, y1) = span(row, self.target_h, self.height);
+            for (column, pixel) in output.chunks_mut(4).enumerate() {
+                let (x0, x1) = span(column, self.target_w, self.width);
+                let y = average(luma, x0, x1, y0, y1);
+                // A chroma sample covers a 2×2 luma group, so the covered
+                // samples are those the luma rectangle touches.
+                let (cx0, cx1) = (x0 / 2, (x1 - 1) / 2 + 1);
+                let (cy0, cy1) = (y0 / 2, (y1 - 1) / 2 + 1);
+                let u = average(chroma_u, cx0, cx1, cy0, cy1);
+                let v = average(chroma_v, cx0, cx1, cy0, cy1);
+                let color = to_rgba(y as i32, u as i32, v as i32);
+                pixel[0] = color[0];
+                pixel[1] = color[1];
+                pixel[2] = color[2];
+                pixel[3] = match alpha {
+                    Some(plane) => average(plane, x0, x1, y0, y1) as u8,
+                    None => 255,
+                };
+            }
+        }
+    }
+}
+
+/// Source range `[from, to)` covered by output index `index` of `count`.
+fn span(index: usize, count: usize, source: usize) -> (usize, usize) {
+    let from = index * source / count;
+    let to = ((index + 1) * source).div_ceil(count);
+    (from, to.max(from + 1).min(source))
+}
+
+/// Mean of the covered rectangle, rounded down.
+fn average(plane: &lforge_bink2::Plane, x0: usize, x1: usize, y0: usize, y1: usize) -> u8 {
+    let mut sum = 0u64;
+    let mut count = 0u64;
+    for row in y0..y1 {
+        let start = row * plane.stride + x0;
+        for byte in &plane.data[start..start + (x1 - x0)] {
+            sum += u64::from(*byte);
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return 0;
+    }
+    (sum / count) as u8
+}
+
+/// Limited range BT.601 to full range RGB for one sample triple.
+fn to_rgba(y: i32, u: i32, v: i32) -> [u8; 4] {
+    let y = 298 * (y - 16);
+    let u = u - 128;
+    let v = v - 128;
+    [
+        clamp((y + 409 * v + 128) >> 8),
+        clamp((y - 100 * u - 208 * v + 128) >> 8),
+        clamp((y + 516 * u + 128) >> 8),
+        255,
+    ]
+}
+
 /// Converts the rows held by `out`, whose first row is `start` in the frame.
 fn convert_band_from(frame: &VideoFrame, out: &mut [u8], start: usize) {
     let width = frame.width() as usize;
@@ -99,21 +278,18 @@ fn convert_band_from(frame: &VideoFrame, out: &mut [u8], start: usize) {
         let luma_row = &luma.data[row * luma.stride..row * luma.stride + width];
         let chroma_row = row / 2;
         for group in 0..width.div_ceil(2) {
-            let u = i32::from(chroma_u.data[chroma_row * chroma_u.stride + group]) - 128;
-            let v = i32::from(chroma_v.data[chroma_row * chroma_v.stride + group]) - 128;
-            let red = 409 * v;
-            let green = -100 * u - 208 * v;
-            let blue = 516 * u;
+            let u = i32::from(chroma_u.data[chroma_row * chroma_u.stride + group]);
+            let v = i32::from(chroma_v.data[chroma_row * chroma_v.stride + group]);
             for half in 0..2 {
                 let column = group * 2 + half;
                 if column >= width {
                     break;
                 }
-                let y = 298 * (i32::from(luma_row[column]) - 16);
                 let at = column * 4;
-                output[at] = clamp((y + red + 128) >> 8);
-                output[at + 1] = clamp((y + green + 128) >> 8);
-                output[at + 2] = clamp((y + blue + 128) >> 8);
+                let color = to_rgba(i32::from(luma_row[column]), u, v);
+                output[at] = color[0];
+                output[at + 1] = color[1];
+                output[at + 2] = color[2];
                 output[at + 3] = alpha.map_or(255, |plane| plane.data[row * plane.stride + column]);
             }
         }
