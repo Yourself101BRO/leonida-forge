@@ -7,6 +7,7 @@ members = [
     "crates/animation",
     "crates/bcpack",
     "crates/binary",
+    "crates/bink2",
     "crates/core",
     "crates/media",
     "crates/model",
@@ -33,6 +34,7 @@ publish = false
 lforge-animation = { path = "crates/animation" }
 lforge-bcpack = { path = "crates/bcpack" }
 lforge-binary = { path = "crates/binary" }
+lforge-bink2 = { path = "crates/bink2" }
 lforge-core = { path = "crates/core" }
 lforge-media = { path = "crates/media" }
 lforge-model = { path = "crates/model" }

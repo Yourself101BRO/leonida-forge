@@ -2779,6 +2779,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lforge-bink2"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "lforge-cli"
 version = "0.1.0"
 dependencies = [
