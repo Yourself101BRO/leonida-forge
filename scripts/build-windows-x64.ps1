@@ -3,7 +3,10 @@
 # machine.
 
 [CmdletBinding()]
-param()
+param(
+    # An official build must carry the decoder; a development build may omit it.
+    [switch]$RequireDecoder
+)
 
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
@@ -35,6 +38,9 @@ if (-not $env:LFORGE_BINK2_ROOT) {
     if (Test-Path -LiteralPath (Join-Path $staged 'lib')) {
         $env:LFORGE_BINK2_ROOT = $staged
     }
+}
+if ($RequireDecoder -and -not $env:LFORGE_BINK2_ROOT) {
+    throw 'no decoder build was found: run scripts/build-bink2-win64.ps1 first'
 }
 
 cargo build --release --locked --target x86_64-pc-windows-msvc -p lforge-desktop -p lforge-cli -p lforge-world-viewer

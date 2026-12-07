@@ -5,7 +5,9 @@
 param(
     [string]$BinDir,
     [string]$OutputDir,
-    [string]$Version
+    [string]$Version,
+    # A development package may omit the decoder; an official one may not.
+    [switch]$AllowMissingDecoder
 )
 
 $ErrorActionPreference = 'Stop'
@@ -164,6 +166,26 @@ $desktopPe = Get-PeImage $desktop
 $cliPe = Get-PeImage $cli
 $viewerPe = Get-PeImage $viewer
 
+# The decoder is loaded from the application directory, so what ships is exactly
+# the three staged libraries, of the right architecture and with known imports.
+if ($decoderDlls.Count -gt 0) {
+    $allowed = @('KERNEL32.dll', 'bcrypt.dll', 'avcodec-63.dll', 'avfilter-12.dll', 'avutil-61.dll')
+    foreach ($dll in $decoderDlls) {
+        $image = Get-PeImage (Join-Path $stage $dll.Name)
+        if ($image.Machine -ne 0x8664) {
+            throw "$($dll.Name) is not an x64 library"
+        }
+        $unexpected = @($image.Imports | Where-Object { $allowed -notcontains $_ })
+        if ($unexpected) {
+            throw "$($dll.Name) imports unexpected libraries: $($unexpected -join ', ')"
+        }
+    }
+    $decoderImports = @($desktopPe.Imports | Where-Object { $_ -match '^av(codec|filter|util)-' })
+    if ($decoderImports.Count -eq 0) {
+        throw 'leonida-forge.exe does not import the packaged decoder, so the build ran without it'
+    }
+}
+
 $privatePaths = @($env:USERPROFILE, $root) | Where-Object { $_ }
 foreach ($image in @($desktopPe, $cliPe, $viewerPe)) {
     if ($image.Machine -ne 0x8664) {
@@ -230,6 +252,9 @@ if (Test-Path -LiteralPath $decoderBin) {
         Copy-Item -Path (Join-Path $decoderBin '*.dll') -Destination $stage
     }
 }
+if ($decoderDlls.Count -eq 0 -and -not $AllowMissingDecoder) {
+    throw 'the decoder libraries are missing: build them with scripts/build-bink2-win64.ps1, or pass -AllowMissingDecoder for a development package'
+}
 $tree = cargo tree --locked --target x86_64-pc-windows-msvc --edges normal --prefix none -p lforge-desktop -p lforge-cli -p lforge-world-viewer
 if ($LASTEXITCODE -ne 0) {
     throw 'cargo tree failed'
@@ -257,10 +282,19 @@ if ($decoderDlls.Count -gt 0) {
 
 This package ships $versions, shared libraries built without modification from
 Librempeg (https://github.com/librempeg/librempeg) at commit
-347a3c467ecb806f2e15b60599fb19229ccec69f, used under the GNU Lesser General
-Public License version 2.1 or later. The complete corresponding source is that
-commit; scripts/build-bink2-win64.ps1 records the exact configuration that
-produces these files and Librempeg's own COPYING.LGPLv2.1 carries the licence.
+347a3c467ecb806f2e15b60599fb19229ccec69f. The Bink video and Bink audio
+decoders in that build state the GNU General Public License version 3 or later
+in their own source headers, so the libraries are distributed under
+GPL-3.0-or-later and this package as a whole is GPL-3.0-or-later, the licence of
+LICENSE.md in this package. Librempeg's configure banner reports version 2.1 of
+the Lesser General Public License for this configuration; the per-file terms are
+the ones that govern, and they are recorded here deliberately.
+
+The complete corresponding source of the libraries is the commit above, whose
+files are unmodified. scripts/build-bink2-win64.ps1 in the project repository
+records the exact configuration, the two build-graph corrections this revision
+needs, and the flags used, so the libraries can be rebuilt from that source.
+There is no offer of support or warranty beyond the licence.
 "@
 }
 [IO.File]::WriteAllText(

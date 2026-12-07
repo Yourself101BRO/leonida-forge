@@ -51,9 +51,63 @@ jobs:
       # The desktop application is Windows-only. Linux builds and tests the CLI.
       - run: cargo test -p lforge-cli --locked
 
+  decoder:
+    name: Decoder (Windows x64)
+    runs-on: windows-2025
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v7
+
+      # The decoder is built from pinned upstream source, never committed.
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            make
+            nasm
+
+      - name: Cache the decoder build
+        id: decoder-cache
+        uses: actions/cache@v4
+        with:
+          path: third-party/bink2-win64
+          key: bink2-${{ hashFiles('scripts/build-bink2-win64.ps1') }}-347a3c467ecb806f2e15b60599fb19229ccec69f
+
+      - name: Fetch the pinned source
+        if: steps.decoder-cache.outputs.cache-hit != 'true'
+        run: |
+          git clone --filter=blob:none https://github.com/librempeg/librempeg.git third-party/bink2-src
+          git -C third-party/bink2-src checkout --detach 347a3c467ecb806f2e15b60599fb19229ccec69f
+
+      - name: Build the decoder
+        if: steps.decoder-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $env:PATH = "C:\msys64\ucrt64\bin;C:\msys64\usr\bin;$env:PATH"
+          pwsh -NoProfile -File scripts/build-bink2-win64.ps1 -Source third-party/bink2-src -BashPath C:\msys64\usr\bin\bash.exe
+
+      - name: Verify the staged decoder
+        shell: pwsh
+        run: |
+          $manifest = 'third-party/bink2-win64/manifest.txt'
+          if (-not (Test-Path -LiteralPath $manifest)) { throw 'the decoder manifest is missing' }
+          Get-Content -LiteralPath $manifest
+          $dlls = @(Get-ChildItem -LiteralPath 'third-party/bink2-win64/bin' -Filter *.dll)
+          if ($dlls.Count -ne 3) { throw "expected three decoder libraries, found $($dlls.Count)" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bink2-win64
+          path: third-party/bink2-win64
+          if-no-files-found: error
+          retention-days: 7
+
   package-windows:
     name: Package (Windows x64)
-    needs: [check, linux-check]
+    needs: [check, linux-check, decoder]
     runs-on: windows-2025
     timeout-minutes: 60
 
@@ -64,8 +118,13 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: bink2-win64
+          path: third-party/bink2-win64
+
       - name: Build release binaries
-        run: pwsh -NoProfile -File scripts/build-windows-x64.ps1
+        run: pwsh -NoProfile -File scripts/build-windows-x64.ps1 -RequireDecoder
 
       - name: Verify and package
         run: pwsh -NoProfile -File scripts/package-windows-x64.ps1

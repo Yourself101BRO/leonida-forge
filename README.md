@@ -63,7 +63,10 @@ scripts\build-windows-x64.ps1
 The library is also needed for a local desktop build; point `LFORGE_BINK2_ROOT`
 at the staged directory before `cargo build`. The build script records the exact
 configuration, and the package ships the shared libraries beside the
-executables together with the licence notice.
+executables together with the licence notice. The libraries are
+GPL-3.0-or-later, the same licence as this repository, because the Bink decoders
+they contain state that licence in their own source headers; the notice names the
+commit and the script that rebuilds them.
 
 ## Testing
 

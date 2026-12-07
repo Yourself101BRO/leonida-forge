@@ -15,8 +15,8 @@ use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Bounds, Context, Entity, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Render,
-    Task, Window, div, img, prelude::*, px, rgb,
+    Bounds, Context, Entity, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, Pixels, Point, Render, Task, Window, div, img, prelude::*, px, rgb,
 };
 use lforge_bink2::{AudioFrame, VideoFrame};
 use lforge_media::bink::{Info, Movie};
@@ -33,10 +33,8 @@ use crate::ui::theme;
 const MAX_MOVIE_BYTES: u64 = 400 << 20;
 /// How often a status is published while nothing else changes.
 const PUBLISH_INTERVAL: Duration = Duration::from_millis(100);
-/// Audio queued ahead of the picture, in device frames.
-const AUDIO_LEAD: usize = 2;
-/// Difference between the audio clock and the wall clock that re-aligns video.
-const DRIFT_TOLERANCE: Duration = Duration::from_millis(120);
+/// Sound queued ahead of the clock, so the device cannot run dry.
+const AUDIO_LEAD_MS: u64 = 200;
 /// Lateness that counts as a dropped frame rather than jitter.
 const LATE_TOLERANCE: Duration = Duration::from_millis(100);
 
@@ -64,9 +62,12 @@ struct Status {
 enum Command {
     Play,
     Pause,
+    Stop,
     Seek(f64),
     Restart,
     Select(usize),
+    Volume(f32),
+    Mute(bool),
 }
 
 struct FrameEvent {
@@ -110,11 +111,17 @@ pub struct VideoViewer {
     size: u64,
     state: State,
     commands: Option<Sender<Command>>,
+    messages: Option<Receiver<Message>>,
     cancel: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
     scrubbing: Option<f64>,
     surface: Bounds<Pixels>,
-    _poll: Task<()>,
+    timeline_area: Bounds<Pixels>,
+    focus: FocusHandle,
+    volume: f32,
+    muted: bool,
+    fullscreen: bool,
+    _ticker: Task<()>,
 }
 
 impl VideoViewer {
@@ -142,12 +149,11 @@ impl VideoViewer {
 
         let poll = cx.spawn(async move |this, cx| {
             loop {
-                let Ok(message) = received.recv() else { break };
-                let updated = this.update(cx, |viewer, cx| {
-                    viewer.apply(message);
-                    cx.notify();
-                });
-                if updated.is_err() {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let keep = this.update(cx, |viewer, cx| viewer.poll(cx)).unwrap_or(false);
+                if !keep {
                     break;
                 }
             }
@@ -157,12 +163,48 @@ impl VideoViewer {
             size: size.unwrap_or(0),
             state: State::Loading,
             commands: Some(outgoing),
+            messages: Some(received),
             cancel,
             thread,
             scrubbing: None,
             surface: Bounds::default(),
-            _poll: poll,
+            timeline_area: Bounds::default(),
+            focus: cx.focus_handle(),
+            volume: 1.0,
+            muted: false,
+            fullscreen: false,
+            _ticker: poll,
         }
+    }
+
+    /// Takes every message the worker published since the last tick.
+    fn poll(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.messages.is_none() {
+            return false;
+        }
+        let mut changed = false;
+        let mut disconnected = false;
+        loop {
+            let received = match self.messages.as_ref() {
+                Some(messages) => messages.try_recv(),
+                None => break,
+            };
+            match received {
+                Ok(message) => {
+                    self.apply(message);
+                    changed = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+        !disconnected
     }
 
     fn apply(&mut self, message: Message) {
@@ -208,12 +250,51 @@ impl VideoViewer {
         self.send(Command::Seek(ratio.clamp(0.0, 1.0)));
         cx.notify();
     }
+
+    fn set_volume(&mut self, volume: f32, cx: &mut Context<Self>) {
+        self.volume = volume.clamp(0.0, 1.0);
+        self.send(Command::Volume(self.volume));
+        cx.notify();
+    }
+
+    fn toggle_mute(&mut self, cx: &mut Context<Self>) {
+        self.muted = !self.muted;
+        self.send(Command::Mute(self.muted));
+        cx.notify();
+    }
+
+    fn toggle_fullscreen(&mut self, window: &mut Window) {
+        window.toggle_fullscreen();
+        self.fullscreen = !self.fullscreen;
+    }
+
+    /// Space plays or pauses, Escape leaves fullscreen.
+    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event.keystroke.key.as_str() {
+            "escape" if self.fullscreen => self.toggle_fullscreen(window),
+            "space" => {
+                if let State::Ready { status, .. } = &self.state {
+                    let command = match status.transport {
+                        Transport::Playing => Command::Pause,
+                        Transport::Paused => Command::Play,
+                        Transport::Ended => Command::Restart,
+                    };
+                    self.send(command);
+                }
+            }
+            _ => return,
+        }
+        cx.notify();
+    }
 }
 
 impl Drop for VideoViewer {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
         self.commands = None;
+        // The worker never blocks on publication, so the join is bounded by one
+        // decode and the thread cannot outlive the window.
+        self.messages = None;
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -260,7 +341,9 @@ impl Render for VideoViewer {
             .bg(rgb(theme::BACKGROUND))
             .text_color(rgb(theme::TEXT))
             .font_family(theme::UI_FONT)
-            .text_sm();
+            .text_sm()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::key_down));
 
         match &self.state {
             State::Loading => base.child(ui::centered_message("Reading the movie…", None)),
@@ -300,30 +383,35 @@ impl Render for VideoViewer {
                     Transport::Ended => "Restart",
                 };
                 let viewer = cx.entity();
-                let bar_width = f32::from(self.surface.size.width);
+                let bar_width = f32::from(self.timeline_area.size.width);
 
                 let timeline = div()
-                    .id("video-timeline")
                     .flex_1()
                     .h(px(16.))
                     .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, {
-                        let viewer = viewer.clone();
-                        move |event: &MouseDownEvent, _, cx| {
-                            let ratio = ratio_at(event.position, viewer.read(cx).surface);
-                            viewer.update(cx, |viewer, cx| viewer.seek_to(ratio, cx));
-                        }
-                    })
-                    .on_mouse_move({
-                        let viewer = viewer.clone();
-                        move |event: &MouseMoveEvent, _, cx| {
-                            if event.pressed_button != Some(MouseButton::Left) {
-                                return;
+                    .on_children_prepainted({
+                        let viewer = cx.entity();
+                        move |bounds, _, cx| {
+                            if let Some(bounds) = bounds.first() {
+                                viewer.update(cx, |viewer, _| viewer.timeline_area = *bounds);
                             }
-                            let ratio = ratio_at(event.position, viewer.read(cx).surface);
-                            viewer.update(cx, |viewer, cx| viewer.seek_to(ratio, cx));
                         }
                     })
+                    .id("video-timeline")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|viewer, event: &MouseDownEvent, _, cx| {
+                            let ratio = ratio_at(event.position, viewer.timeline_area);
+                            viewer.seek_to(ratio, cx);
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(|viewer, event: &MouseMoveEvent, _, cx| {
+                        if event.pressed_button != Some(MouseButton::Left) {
+                            return;
+                        }
+                        let ratio = ratio_at(event.position, viewer.timeline_area);
+                        viewer.seek_to(ratio, cx);
+                    }))
                     .child(
                         div().size_full().rounded_sm().bg(rgb(theme::BORDER)).child(
                             div()
@@ -370,11 +458,6 @@ impl Render for VideoViewer {
                     div()
                         .flex_1()
                         .min_h(px(0.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .when(*alpha, |element| element.bg(rgb(theme::VIEWPORT)))
-                        .child(picture)
                         .on_children_prepainted({
                             let viewer = cx.entity();
                             move |bounds, _, cx| {
@@ -382,7 +465,16 @@ impl Render for VideoViewer {
                                     viewer.update(cx, |viewer, _| viewer.surface = *bounds);
                                 }
                             }
-                        }),
+                        })
+                        .child(
+                            div()
+                                .size_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(*alpha, |element| element.bg(rgb(theme::VIEWPORT)))
+                                .child(picture),
+                        ),
                 )
                 .child(
                     div()
@@ -410,6 +502,12 @@ impl Render for VideoViewer {
                                         cx.notify();
                                     },
                                 )))
+                                .child(ui::button("video-stop", "Stop").on_click(cx.listener(
+                                    |viewer, _, _, cx| {
+                                        viewer.send(Command::Stop);
+                                        cx.notify();
+                                    },
+                                )))
                                 .child(ui::button("video-restart", "Restart").on_click(
                                     cx.listener(|viewer, _, _, cx| {
                                         viewer.send(Command::Restart);
@@ -422,6 +520,47 @@ impl Render for VideoViewer {
                                     time_label(status.duration.as_secs_f64())
                                 )))
                                 .child(timeline)
+                                .child(
+                                    ui::button("video-mute", if self.muted { "Unmute" } else { "Mute" })
+                                        .on_click(cx.listener(|viewer, _, _, cx| {
+                                            viewer.toggle_mute(cx);
+                                        })),
+                                )
+                                .child(
+                                    ui::button("video-volume-down", "−").on_click(cx.listener(
+                                        |viewer, _, _, cx| {
+                                            let volume = (viewer.volume - 0.1).max(0.0);
+                                            viewer.set_volume(volume, cx);
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(34.))
+                                        .child(format!("{:.0}%", self.volume * 100.0)),
+                                )
+                                .child(
+                                    ui::button("video-volume-up", "+").on_click(cx.listener(
+                                        |viewer, _, _, cx| {
+                                            let volume = (viewer.volume + 0.1).min(1.0);
+                                            viewer.set_volume(volume, cx);
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    ui::button(
+                                        "video-fullscreen",
+                                        if self.fullscreen {
+                                            "Leave Fullscreen"
+                                        } else {
+                                            "Fullscreen"
+                                        },
+                                    )
+                                    .on_click(cx.listener(|viewer, _, window, cx| {
+                                        viewer.toggle_fullscreen(window);
+                                        cx.notify();
+                                    })),
+                                )
                                 .children(tracks),
                         )
                         .child(
@@ -521,6 +660,82 @@ fn clamp(value: i32) -> u8 {
     value.clamp(0, 255) as u8
 }
 
+/// Media time of the picture on screen.
+///
+/// The audio device is the clock whenever it consumes samples, because the
+/// sound cannot be retimed without being heard; the monotonic clock covers a
+/// movie with no device. `start` fixes the origin at the given media time.
+struct Clock {
+    time_base: Duration,
+    played_base: u64,
+    wall_base: Instant,
+}
+
+impl Clock {
+    fn new() -> Self {
+        Self {
+            time_base: Duration::ZERO,
+            played_base: 0,
+            wall_base: Instant::now(),
+        }
+    }
+
+    fn start(&mut self, at: Duration, sink: Option<&Box<dyn Sink>>) {
+        self.time_base = at;
+        self.played_base = sink.map_or(0, |sink| sink.played());
+        self.wall_base = Instant::now();
+    }
+
+    fn read(&self, sink: Option<&Box<dyn Sink>>) -> Duration {
+        match sink {
+            Some(sink) => {
+                let rate = f64::from(sink.rate()).max(1.0);
+                let played = sink.played().saturating_sub(self.played_base) as f64 / rate;
+                self.time_base + Duration::from_secs_f64(played)
+            }
+            None => self.time_base + self.wall_base.elapsed(),
+        }
+    }
+}
+
+/// Sends what the device queue refused and reports whether it can take a whole
+/// record. At most one record plus a partial tail is ever held, so a stalled
+/// device delays audio instead of growing the buffer.
+fn drain_audio(sink: &dyn Sink, audio: &mut AudioTrack) -> bool {
+    if !audio.pending.is_empty() {
+        let accepted = sink.push(&audio.pending);
+        let consumed = (accepted * usize::from(audio.channels)).min(audio.pending.len());
+        audio.pending.drain(..consumed);
+    }
+    audio.pending.is_empty() && sink.queued() < sink.capacity() / 2
+}
+
+/// Decodes the next frame, converts it and hands it to the window.
+fn present(
+    movie: &mut Movie<'_>,
+    frame: &mut VideoFrame,
+    rgba: &mut Vec<u8>,
+    status: &mut Status,
+    messages: &SyncSender<Message>,
+) -> Result<u32, String> {
+    let index = movie.decode_next(frame).map_err(|error| error.to_string())?;
+    let (width, height) = frame_to_rgba(frame, rgba);
+    let image = files::images::render_rgba(std::mem::take(rgba), width, height)?;
+    // A frame the queue cannot take is a presentation delay, and is counted.
+    if messages
+        .try_send(Message::Frame(Box::new(FrameEvent {
+            image,
+            index,
+            alpha: frame.has_alpha(),
+        })))
+        .is_err()
+    {
+        status.late += 1;
+    }
+    status.frame = index;
+    Ok(index)
+}
+
 fn run(
     root: PathBuf,
     resource: Arc<lforge_core::resource::ResourcePath>,
@@ -537,14 +752,14 @@ fn run(
     {
         Ok(bytes) => bytes,
         Err(reason) => {
-            let _ = messages.send(Message::Failed(reason));
+            let _ = messages.try_send(Message::Failed(reason));
             return;
         }
     };
     let mut movie = match Movie::open(&bytes, &Limits::default()) {
         Ok(movie) => movie,
         Err(reason) => {
-            let _ = messages.send(Message::Failed(reason.to_string()));
+            let _ = messages.try_send(Message::Failed(reason.to_string()));
             return;
         }
     };
@@ -561,7 +776,6 @@ fn run(
     if let Some(track) = info.tracks.first()
         && let Ok(output) = Output::open(u32::from(track.rate))
     {
-        output.set_playing(true);
         audio.channels = track.channels;
         sink = Some(Box::new(output));
     }
@@ -582,9 +796,9 @@ fn run(
         errors: 0,
     };
     let announce = |status: &Status| {
-        let _ = messages.send(Message::Status(Box::new(status.clone())));
+        let _ = messages.try_send(Message::Status(Box::new(status.clone())));
     };
-    let _ = messages.send(Message::Opened(Box::new(Opened {
+    let _ = messages.try_send(Message::Opened(Box::new(Opened {
         info: info.clone(),
         status: status.clone(),
     })));
@@ -592,8 +806,17 @@ fn run(
     let mut frame = VideoFrame::default();
     let mut scratch = VideoFrame::default();
     let mut rgba = Vec::new();
-    let mut base = Instant::now();
-    let mut published = Instant::now() - PUBLISH_INTERVAL;
+    let mut clock = Clock::new();
+    let mut audio_cursor = 0u32;
+    let mut published = Instant::now();
+
+    // The opening picture is decoded without starting playback, so the window
+    // shows the movie and stays silent until the transport is started.
+    if let Err(reason) = present(&mut movie, &mut frame, &mut rgba, &mut status, messages) {
+        let _ = messages.try_send(Message::Failed(reason));
+        return;
+    }
+    announce(&status);
 
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -605,10 +828,11 @@ fn run(
                 Ok(Command::Play) => {
                     if status.transport != Transport::Playing {
                         status.transport = Transport::Playing;
-                        base = Instant::now();
+                        // The sound resumes with the picture on screen.
+                        audio_cursor = status.frame;
+                        clock.start(info.time_of(movie.position()), sink.as_ref());
                         if let Some(sink) = &sink {
                             sink.set_playing(true);
-                            sink.reset_played();
                         }
                     }
                 }
@@ -622,6 +846,13 @@ fn run(
                     seek_to = Some(0.0);
                     status.transport = Transport::Playing;
                 }
+                Ok(Command::Stop) => {
+                    seek_to = Some(0.0);
+                    status.transport = Transport::Paused;
+                    if let Some(sink) = &sink {
+                        sink.set_playing(false);
+                    }
+                }
                 Ok(Command::Seek(ratio)) => seek_to = Some(ratio),
                 Ok(Command::Select(track)) => {
                     if track < info.tracks.len() {
@@ -629,6 +860,21 @@ fn run(
                         status.selected = track;
                         audio.pending.clear();
                         audio.frame = AudioFrame::default();
+                        audio_cursor = status.frame;
+                        if let Some(sink) = &sink {
+                            sink.clear();
+                        }
+                        clock.start(info.time_of(movie.position()), sink.as_ref());
+                    }
+                }
+                Ok(Command::Volume(volume)) => {
+                    if let Some(sink) = &sink {
+                        sink.set_volume(volume);
+                    }
+                }
+                Ok(Command::Mute(muted)) => {
+                    if let Some(sink) = &sink {
+                        sink.set_muted(muted);
                     }
                 }
                 Err(TryRecvError::Empty) => break,
@@ -644,21 +890,27 @@ fn run(
                 Err(reason) => {
                     status.errors += 1;
                     announce(&status);
-                    let _ = messages.send(Message::Failed(reason.to_string()));
+                    let _ = messages.try_send(Message::Failed(reason.to_string()));
                     return;
                 }
             }
+            audio.pending.clear();
+            audio_cursor = movie.position();
             if let Some(sink) = &sink {
                 sink.clear();
-                sink.reset_played();
             }
-            audio.pending.clear();
-            base = Instant::now();
+            clock.start(info.time_of(movie.position()), sink.as_ref());
+            if status.transport == Transport::Playing
+                && let Some(sink) = &sink
+            {
+                sink.set_playing(true);
+            }
             announce(&status);
+            published = Instant::now();
+            continue;
         }
 
         if status.transport != Transport::Playing {
-            announce(&status);
             std::thread::sleep(Duration::from_millis(20));
             continue;
         }
@@ -672,66 +924,71 @@ fn run(
             continue;
         }
 
-        // Queue this frame's audio ahead of the picture it belongs to.
+        // The device is the clock, so it must never run dry: queue the sound of
+        // upcoming frames until the queue holds the lead, whatever the picture
+        // is doing. Without this the clock stops with the queue and the picture
+        // waits for a time that cannot arrive.
+        if let Some(sink) = sink.as_deref() {
+            let lead = Duration::from_millis(AUDIO_LEAD_MS);
+            let rate = f64::from(sink.rate()).max(1.0);
+            let mut guard = 0u32;
+            while audio_cursor < info.frame_count && guard < 64 {
+                let queued = Duration::from_secs_f64(sink.queued() as f64 / rate);
+                if queued >= lead || !audio.pending.is_empty() && !drain_audio(sink, &mut audio) {
+                    break;
+                }
+                if info.tracks.is_empty() {
+                    break;
+                }
+                if let Ok(samples) = movie.decode_audio(selected, audio_cursor, &mut audio.frame)
+                    && samples > 0
+                {
+                    audio.pending.extend_from_slice(&audio.frame.data);
+                    drain_audio(sink, &mut audio);
+                }
+                audio_cursor += 1;
+                guard += 1;
+            }
+        }
+
+        // Hold the decoder back until the frame is due, so presentation follows
+        // the clock rather than the decoder's speed.
+        let index = movie.position();
+        let due = info.time_of(index);
+        let now = clock.read(sink.as_ref());
+        if due > now + Duration::from_millis(2) {
+            std::thread::sleep((due - now).min(Duration::from_millis(20)));
+            continue;
+        }
+
         if !info.tracks.is_empty()
-            && let Ok(samples) = movie.decode_audio(selected, movie.position(), &mut audio.frame)
+            && let Ok(samples) = movie.decode_audio(selected, index, &mut audio.frame)
             && samples > 0
         {
             audio.pending.extend_from_slice(&audio.frame.data);
         }
-        if let Some(sink) = &sink {
-            if audio.pending.len() >= audio.channels as usize * AUDIO_LEAD {
-                let accepted = sink.push(&audio.pending);
-                let consumed = (accepted * audio.channels as usize).min(audio.pending.len());
-                audio.pending.drain(..consumed);
-            }
-            if sink.queued() >= sink.capacity() / 2 {
-                std::thread::sleep(Duration::from_millis(2));
-                announce(&status);
-                continue;
-            }
+        if let Some(sink) = sink.as_deref() {
+            drain_audio(sink, &mut audio);
         }
 
-        let index = movie.position();
-        if let Err(reason) = movie.decode_next(&mut frame) {
+        if !info.tracks.is_empty()
+            && let Ok(samples) = movie.decode_audio(selected, index, &mut audio.frame)
+            && samples > 0
+        {
+            audio.pending.extend_from_slice(&audio.frame.data);
+        }
+        if let Some(sink) = sink.as_deref() {
+            drain_audio(sink, &mut audio);
+        }
+
+        if let Err(reason) = present(&mut movie, &mut frame, &mut rgba, &mut status, messages) {
             status.errors += 1;
             announce(&status);
-            let _ = messages.send(Message::Failed(reason.to_string()));
+            let _ = messages.try_send(Message::Failed(reason));
             return;
         }
-        let (width, height) = frame_to_rgba(&frame, &mut rgba);
-        match files::images::render_rgba(std::mem::take(&mut rgba), width, height) {
-            Ok(image) => {
-                let _ = messages.send(Message::Frame(Box::new(FrameEvent {
-                    image,
-                    index,
-                    alpha: frame.has_alpha(),
-                })));
-            }
-            Err(reason) => {
-                status.errors += 1;
-                announce(&status);
-                let _ = messages.send(Message::Failed(reason));
-                return;
-            }
-        }
-
-        // Presentation: follow the audio clock when a device consumes samples,
-        // otherwise the monotonic clock.
-        if let Some(sink) = &sink {
-            let played = Duration::from_secs_f64(sink.played() as f64 / f64::from(sink.rate()));
-            if played + DRIFT_TOLERANCE < base.elapsed() {
-                base = Instant::now() - played;
-            }
-        }
-        let target = info.time_of(index + 1);
-        let elapsed = base.elapsed();
-        if target > elapsed {
-            let wait = target - elapsed;
-            if wait > Duration::from_millis(1) {
-                std::thread::sleep(wait.min(Duration::from_millis(50)));
-            }
-        } else if elapsed - target > LATE_TOLERANCE {
+        let shown = clock.read(sink.as_ref());
+        if shown > due + LATE_TOLERANCE {
             status.late += 1;
         }
         if published.elapsed() >= PUBLISH_INTERVAL {
@@ -740,7 +997,6 @@ fn run(
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
