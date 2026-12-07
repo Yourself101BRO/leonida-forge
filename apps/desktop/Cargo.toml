@@ -25,6 +25,7 @@ image.workspace = true
 jpeg-decoder.workspace = true
 lforge-animation.workspace = true
 lforge-binary.workspace = true
+lforge-bink2.workspace = true
 lforge-core.workspace = true
 lforge-media.workspace = true
 lforge-model.workspace = true

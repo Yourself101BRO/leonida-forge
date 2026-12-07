@@ -18,6 +18,7 @@ mod pose_panel;
 mod renderer_demo;
 pub mod text;
 pub mod texture;
+pub mod video;
 mod viewport;
 
 pub use animation_picker::AnimationPicker;

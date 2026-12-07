@@ -1188,9 +1188,30 @@ impl Explorer {
                     Ok(Identified::Unknown) if text_document => {
                         crate::viewers::text::open(path, resource, access, cx)
                     }
-                    // BK2 video and ADAT audio have a structural information
-                    // view. An entry with no canonical resource cannot be read
-                    // through the archive adapter, so it keeps the byte view.
+                    // BK2 video plays in its own window when a decoder is
+                    // built in; otherwise it keeps the structural view.
+                    Ok(Identified::Unknown)
+                        if format_id == Some("kb2") && lforge_bink2::is_available() =>
+                    {
+                        let root = files::split_location(&path).map(|(file, _)| file.to_path_buf());
+                        match (root, resource.clone()) {
+                            (Some(root), Some(resource)) => crate::viewers::video::open(
+                                root,
+                                resource,
+                                name.clone(),
+                                size,
+                                this.core_access(),
+                                access.clone(),
+                                cx.entity(),
+                                cx,
+                            ),
+                            _ => open_binary_inspector(path, access, cx),
+                        }
+                    }
+                    // ADAT audio and BK2 without a decoder have a structural
+                    // information view. An entry with no canonical resource
+                    // cannot be read through the archive adapter, so it keeps
+                    // the byte view.
                     Ok(Identified::Unknown) if matches!(format_id, Some("kb2" | "adat")) => {
                         let root = files::split_location(&path).map(|(file, _)| file.to_path_buf());
                         match (root, resource.clone()) {

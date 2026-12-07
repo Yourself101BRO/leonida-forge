@@ -2841,6 +2841,7 @@ dependencies = [
  "jpeg-decoder",
  "lforge-animation",
  "lforge-binary",
+ "lforge-bink2",
  "lforge-core",
  "lforge-media",
  "lforge-model",
