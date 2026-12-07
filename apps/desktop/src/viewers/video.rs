@@ -19,6 +19,7 @@ use gpui::{
     MouseMoveEvent, Pixels, Point, Render, Task, Window, div, img, prelude::*, px, rgb,
 };
 use lforge_bink2::{AudioFrame, VideoFrame};
+use lforge_media::Resampler;
 use lforge_media::bink::{Info, Movie};
 use lforge_rage9::kb2::Limits;
 
@@ -152,7 +153,9 @@ impl VideoViewer {
                 cx.background_executor()
                     .timer(Duration::from_millis(16))
                     .await;
-                let keep = this.update(cx, |viewer, cx| viewer.poll(cx)).unwrap_or(false);
+                let keep = this
+                    .update(cx, |viewer, cx| viewer.poll(cx))
+                    .unwrap_or(false);
                 if !keep {
                     break;
                 }
@@ -184,14 +187,10 @@ impl VideoViewer {
         }
         let mut changed = false;
         let mut disconnected = false;
-        loop {
-            let received = match self.messages.as_ref() {
-                Some(messages) => messages.try_recv(),
-                None => break,
-            };
+        while let Some(received) = self.messages.as_ref().map(|messages| messages.try_recv()) {
             match received {
                 Ok(message) => {
-                    self.apply(message);
+                    self.apply(message, cx);
                     changed = true;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
@@ -207,7 +206,7 @@ impl VideoViewer {
         !disconnected
     }
 
-    fn apply(&mut self, message: Message) {
+    fn apply(&mut self, message: Message, cx: &mut Context<Self>) {
         match message {
             Message::Failed(reason) => self.state = State::Failed(reason),
             Message::Opened(opened) => {
@@ -228,7 +227,12 @@ impl VideoViewer {
                 {
                     status.frame = event.index;
                     *alpha = event.alpha;
-                    *shown = Some(event.image);
+                    let previous = shown.replace(event.image);
+                    // Each presentation is a new image id, and the renderer keeps
+                    // an atlas entry per id until it is released.
+                    if let Some(previous) = previous {
+                        cx.drop_image(previous, None);
+                    }
                 }
             }
             Message::Status(status) => {
@@ -521,32 +525,33 @@ impl Render for VideoViewer {
                                 )))
                                 .child(timeline)
                                 .child(
-                                    ui::button("video-mute", if self.muted { "Unmute" } else { "Mute" })
-                                        .on_click(cx.listener(|viewer, _, _, cx| {
-                                            viewer.toggle_mute(cx);
-                                        })),
-                                )
-                                .child(
-                                    ui::button("video-volume-down", "−").on_click(cx.listener(
+                                    ui::button(
+                                        "video-mute",
+                                        if self.muted { "Unmute" } else { "Mute" },
+                                    )
+                                    .on_click(cx.listener(
                                         |viewer, _, _, cx| {
-                                            let volume = (viewer.volume - 0.1).max(0.0);
-                                            viewer.set_volume(volume, cx);
+                                            viewer.toggle_mute(cx);
                                         },
                                     )),
                                 )
+                                .child(ui::button("video-volume-down", "−").on_click(cx.listener(
+                                    |viewer, _, _, cx| {
+                                        let volume = (viewer.volume - 0.1).max(0.0);
+                                        viewer.set_volume(volume, cx);
+                                    },
+                                )))
                                 .child(
                                     div()
                                         .w(px(34.))
                                         .child(format!("{:.0}%", self.volume * 100.0)),
                                 )
-                                .child(
-                                    ui::button("video-volume-up", "+").on_click(cx.listener(
-                                        |viewer, _, _, cx| {
-                                            let volume = (viewer.volume + 0.1).min(1.0);
-                                            viewer.set_volume(volume, cx);
-                                        },
-                                    )),
-                                )
+                                .child(ui::button("video-volume-up", "+").on_click(cx.listener(
+                                    |viewer, _, _, cx| {
+                                        let volume = (viewer.volume + 0.1).min(1.0);
+                                        viewer.set_volume(volume, cx);
+                                    },
+                                )))
                                 .child(
                                     ui::button(
                                         "video-fullscreen",
@@ -556,10 +561,12 @@ impl Render for VideoViewer {
                                             "Fullscreen"
                                         },
                                     )
-                                    .on_click(cx.listener(|viewer, _, window, cx| {
-                                        viewer.toggle_fullscreen(window);
-                                        cx.notify();
-                                    })),
+                                    .on_click(cx.listener(
+                                        |viewer, _, window, cx| {
+                                            viewer.toggle_fullscreen(window);
+                                            cx.notify();
+                                        },
+                                    )),
                                 )
                                 .children(tracks),
                         )
@@ -680,13 +687,13 @@ impl Clock {
         }
     }
 
-    fn start(&mut self, at: Duration, sink: Option<&Box<dyn Sink>>) {
+    fn start(&mut self, at: Duration, sink: Option<&dyn Sink>) {
         self.time_base = at;
         self.played_base = sink.map_or(0, |sink| sink.played());
         self.wall_base = Instant::now();
     }
 
-    fn read(&self, sink: Option<&Box<dyn Sink>>) -> Duration {
+    fn read(&self, sink: Option<&dyn Sink>) -> Duration {
         match sink {
             Some(sink) => {
                 let rate = f64::from(sink.rate()).max(1.0);
@@ -701,11 +708,12 @@ impl Clock {
 /// Sends what the device queue refused and reports whether it can take a whole
 /// record. At most one record plus a partial tail is ever held, so a stalled
 /// device delays audio instead of growing the buffer.
-fn drain_audio(sink: &dyn Sink, audio: &mut AudioTrack) -> bool {
+fn drain_audio(sink: &dyn Sink, audio: &mut AudioTrack, pushed: &mut u64) -> bool {
     if !audio.pending.is_empty() {
         let accepted = sink.push(&audio.pending);
         let consumed = (accepted * usize::from(audio.channels)).min(audio.pending.len());
         audio.pending.drain(..consumed);
+        *pushed += accepted as u64;
     }
     audio.pending.is_empty() && sink.queued() < sink.capacity() / 2
 }
@@ -718,7 +726,9 @@ fn present(
     status: &mut Status,
     messages: &SyncSender<Message>,
 ) -> Result<u32, String> {
-    let index = movie.decode_next(frame).map_err(|error| error.to_string())?;
+    let index = movie
+        .decode_next(frame)
+        .map_err(|error| error.to_string())?;
     let (width, height) = frame_to_rgba(frame, rgba);
     let image = files::images::render_rgba(std::mem::take(rgba), width, height)?;
     // A frame the queue cannot take is a presentation delay, and is counted.
@@ -771,12 +781,20 @@ fn run(
     };
 
     let mut sink: Option<Box<dyn Sink>> = None;
+    let mut resampler: Option<Resampler> = None;
     let mut selected = 0usize;
     let mut audio = AudioTrack::default();
     if let Some(track) = info.tracks.first()
         && let Ok(output) = Output::open(u32::from(track.rate))
     {
         audio.channels = track.channels;
+        // The device decides the rate it consumes; the track's own rate is
+        // converted to it instead of being played at the wrong speed.
+        resampler = Some(Resampler::new(
+            u32::from(track.rate),
+            output.rate(),
+            track.channels,
+        ));
         sink = Some(Box::new(output));
     }
 
@@ -808,6 +826,7 @@ fn run(
     let mut rgba = Vec::new();
     let mut clock = Clock::new();
     let mut audio_cursor = 0u32;
+    let mut pushed_frames = 0u64;
     let mut published = Instant::now();
 
     // The opening picture is decoded without starting playback, so the window
@@ -830,7 +849,7 @@ fn run(
                         status.transport = Transport::Playing;
                         // The sound resumes with the picture on screen.
                         audio_cursor = status.frame;
-                        clock.start(info.time_of(movie.position()), sink.as_ref());
+                        clock.start(info.time_of(movie.position()), sink.as_deref());
                         if let Some(sink) = &sink {
                             sink.set_playing(true);
                         }
@@ -860,11 +879,14 @@ fn run(
                         status.selected = track;
                         audio.pending.clear();
                         audio.frame = AudioFrame::default();
+                        if let Some(resampler) = resampler.as_mut() {
+                            resampler.reset();
+                        }
                         audio_cursor = status.frame;
                         if let Some(sink) = &sink {
                             sink.clear();
                         }
-                        clock.start(info.time_of(movie.position()), sink.as_ref());
+                        clock.start(info.time_of(movie.position()), sink.as_deref());
                     }
                 }
                 Ok(Command::Volume(volume)) => {
@@ -895,11 +917,14 @@ fn run(
                 }
             }
             audio.pending.clear();
+            if let Some(resampler) = resampler.as_mut() {
+                resampler.reset();
+            }
             audio_cursor = movie.position();
             if let Some(sink) = &sink {
                 sink.clear();
             }
-            clock.start(info.time_of(movie.position()), sink.as_ref());
+            clock.start(info.time_of(movie.position()), sink.as_deref());
             if status.transport == Transport::Playing
                 && let Some(sink) = &sink
             {
@@ -934,7 +959,10 @@ fn run(
             let mut guard = 0u32;
             while audio_cursor < info.frame_count && guard < 64 {
                 let queued = Duration::from_secs_f64(sink.queued() as f64 / rate);
-                if queued >= lead || !audio.pending.is_empty() && !drain_audio(sink, &mut audio) {
+                if queued >= lead
+                    || !audio.pending.is_empty()
+                        && !drain_audio(sink, &mut audio, &mut pushed_frames)
+                {
                     break;
                 }
                 if info.tracks.is_empty() {
@@ -943,8 +971,11 @@ fn run(
                 if let Ok(samples) = movie.decode_audio(selected, audio_cursor, &mut audio.frame)
                     && samples > 0
                 {
-                    audio.pending.extend_from_slice(&audio.frame.data);
-                    drain_audio(sink, &mut audio);
+                    match resampler.as_mut() {
+                        Some(resampler) => resampler.process(&audio.frame.data, &mut audio.pending),
+                        None => audio.pending.extend_from_slice(&audio.frame.data),
+                    }
+                    drain_audio(sink, &mut audio, &mut pushed_frames);
                 }
                 audio_cursor += 1;
                 guard += 1;
@@ -955,30 +986,10 @@ fn run(
         // the clock rather than the decoder's speed.
         let index = movie.position();
         let due = info.time_of(index);
-        let now = clock.read(sink.as_ref());
+        let now = clock.read(sink.as_deref());
         if due > now + Duration::from_millis(2) {
             std::thread::sleep((due - now).min(Duration::from_millis(20)));
             continue;
-        }
-
-        if !info.tracks.is_empty()
-            && let Ok(samples) = movie.decode_audio(selected, index, &mut audio.frame)
-            && samples > 0
-        {
-            audio.pending.extend_from_slice(&audio.frame.data);
-        }
-        if let Some(sink) = sink.as_deref() {
-            drain_audio(sink, &mut audio);
-        }
-
-        if !info.tracks.is_empty()
-            && let Ok(samples) = movie.decode_audio(selected, index, &mut audio.frame)
-            && samples > 0
-        {
-            audio.pending.extend_from_slice(&audio.frame.data);
-        }
-        if let Some(sink) = sink.as_deref() {
-            drain_audio(sink, &mut audio);
         }
 
         if let Err(reason) = present(&mut movie, &mut frame, &mut rgba, &mut status, messages) {
@@ -987,9 +998,30 @@ fn run(
             let _ = messages.try_send(Message::Failed(reason));
             return;
         }
-        let shown = clock.read(sink.as_ref());
+        let shown = clock.read(sink.as_deref());
         if shown > due + LATE_TOLERANCE {
             status.late += 1;
+        }
+        if index % 30 == 0 {
+            let drift = shown.as_secs_f64() - due.as_secs_f64();
+            log::debug!(
+                "frame {index} drift_ms={:.1} late={}",
+                drift * 1000.0,
+                status.late
+            );
+        }
+        if index % 150 == 0
+            && let Some(sink) = sink.as_deref()
+        {
+            log::info!(
+                "audio pushed={} played={} queued={} track={} device={} seconds={:.2}",
+                pushed_frames,
+                sink.played(),
+                sink.queued(),
+                info.tracks.get(selected).map_or(0, |track| track.rate),
+                sink.rate(),
+                due.as_secs_f64()
+            );
         }
         if published.elapsed() >= PUBLISH_INTERVAL {
             published = Instant::now();
