@@ -832,7 +832,8 @@ fn run(
     let mut pushed_frames = 0u64;
     let mut published = Instant::now();
     let mut stalls = 0u64;
-    let mut last_transport = Transport::Paused;
+    let mut last_transport = status.transport;
+    let mut last_selected = status.selected;
 
     // The opening picture is decoded without starting playback, so the window
     // shows the movie and stays silent until the transport is started.
@@ -914,14 +915,20 @@ fn run(
             }
         }
 
-        if status.transport != last_transport {
-            log::debug!(
-                "transport {:?} -> {:?} at frame {}",
-                last_transport,
-                status.transport,
-                status.frame
-            );
-            last_transport = status.transport;
+        if status.transport != last_transport || status.selected != last_selected {
+            if status.transport != last_transport {
+                log::debug!(
+                    "transport {:?} -> {:?} at frame {}",
+                    last_transport,
+                    status.transport,
+                    status.frame
+                );
+                last_transport = status.transport;
+            }
+            last_selected = status.selected;
+            // The window draws the transport from published state, so a change
+            // a command just made is published before the next frame.
+            announce(&status);
         }
 
         if let Some(ratio) = seek_to {
