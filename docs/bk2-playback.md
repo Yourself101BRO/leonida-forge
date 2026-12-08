@@ -50,11 +50,17 @@ end positions in the last record, and the samples beyond the declaration are
 still decoded. The 533 s fixture declares 25,624,000 frames and decodes
 25,624,320. The extra 320 are the real tail and match the sequential PCM.
 
-Counters keep four populations apart: records and samples the decoder
-produced, samples the device queue accepted, samples the device consumed, and
-samples a seek or a lost device threw away. The device's own underrun count is
-reported separately from the final buffer's silence padding and from the
-picture's clock fallbacks.
+The end-of-run log names every counter with its unit: `decoded_src_frames`,
+`pushed_dev_frames`, `played_dev_frames`, `discarded_dev_frames` and
+`lost_dev_frames` for the sound, `decoded` and `recovery_skipped` for the
+picture. `played + discarded + lost` must equal `pushed`, which the log reports
+as `audio_exact`. On the picture side `decoded + recovery_skipped` must reach
+the last position the transport held: a frame between zero and that position
+that neither counter covers is reported as `unexplained`, and any seek makes
+`span_exact` false because the counts no longer describe one continuous pass.
+The device's own underrun count is reported apart from the final buffer's
+silence padding, `end_underruns`, which counts only after the source was
+exhausted, and from the picture's clock fallbacks.
 
 ## When the decoder cannot keep up
 
@@ -79,6 +85,13 @@ independent frame left there is nothing to restart from, so in both cases the
 picture holds and the status line reports the overload. Media time keeps
 running, so the movie still ends when its duration is up.
 
+The conversion pool is bounded twice: by a frame count, `queue + workers + 1`
+and at least six, and by a byte budget of 1 GiB. A frame costs its decoded
+planes and its converted buffer, four bytes a pixel each, so a 4K frame kept at
+native size costs 66,355,200 bytes and the pool holds nine of them. One frame
+larger than 512 MiB is refused when the movie is opened instead of being
+multiplied by the frame count.
+
 ## Measured
 
 Release build, Windows, RTX 4070 Ti, canvas 960x540.
@@ -96,8 +109,9 @@ with no device underrun; only the picture falls behind.
 
 A simulated device loss at 12 s into a 30 s clip reopens the device and
 repositions the producer at the media position the device had consumed. The run
-ends with 900 of 900 frames shown, 1,452,480 samples decoded and pushed,
-1,440,000 played, and 11,520 queued samples counted as discarded by the loss.
+ends with 900 of 900 frames decoded and shown, 1,453,440 frames decoded and
+pushed, 1,440,000 played, the 13,440 the queue held at the loss counted as
+lost, nothing unaccounted and no device underrun.
 
 The 1080p clip keeps drift at 3.3 ms over 20 s, reports nothing late or skipped,
 and pushes 963,840 audio frames while the device plays 951,840 of them.
