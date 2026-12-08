@@ -271,19 +271,12 @@ impl CoreAccess {
         resource: &ResourcePath,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<lforge_binary::Source, SaveError> {
-        use std::io::{Seek, SeekFrom, Write};
+        use std::io::{Seek, SeekFrom};
 
         let (archive, entry) = self.resolve(root_file, resource, cancel)?;
         let mut file = tempfile::tempfile()
             .map_err(|err| SaveError::Archive(format!("cannot create a temporary file: {err}")))?;
-        {
-            let mut out = std::io::BufWriter::new(&mut file);
-            archive
-                .write_entry(&entry, &mut out, u64::MAX, cancel)
-                .map_err(SaveError::Archive)?;
-            out.flush()
-                .map_err(|err| SaveError::Archive(format!("cannot finish the spool: {err}")))?;
-        }
+        spool_entry(&mut file, &archive, &entry, &|_| {}, cancel)?;
         file.seek(SeekFrom::Start(0))
             .map_err(|err| SaveError::Archive(format!("cannot rewind the spool: {err}")))?;
         lforge_binary::Source::from_file(file)
@@ -317,6 +310,29 @@ impl CoreAccess {
         let entry = one_entry(&archive, &tables, &entry_component)?;
         Ok((archive, entry))
     }
+}
+
+/// Copies `entry` into `file` and reports the bytes written after every step.
+///
+/// The copy is the spool's own step: the file is rewound and handed to the
+/// container by [`CoreAccess::spool`]. Reporting the progress lets a caller
+/// observe how far the spool got and cancel it between two reads.
+fn spool_entry(
+    file: &mut std::fs::File,
+    archive: &Archive,
+    entry: &ArchiveEntry,
+    progress: &dyn Fn(u64),
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<u64, SaveError> {
+    use std::io::Write;
+
+    let mut out = std::io::BufWriter::new(file);
+    let written = archive
+        .write_entry_progress(entry, &mut out, u64::MAX, progress, cancel)
+        .map_err(SaveError::Archive)?;
+    out.flush()
+        .map_err(|err| SaveError::Archive(format!("cannot finish the spool: {err}")))?;
+    Ok(written.bytes)
 }
 
 /// The file system path the explorer uses for `resource`, rooted at the
@@ -353,3 +369,6 @@ fn one_entry(
         ))),
     }
 }
+
+#[cfg(test)]
+mod tests;
