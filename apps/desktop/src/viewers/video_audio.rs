@@ -106,6 +106,9 @@ pub struct AudioTotals {
     pub pushed: u64,
     /// Sample frames thrown away by an intentional seek or track change.
     pub discarded: u64,
+    /// Sample frames lost with a failed device, which the caller did not ask
+    /// for.
+    pub lost: u64,
     /// Times an involuntary device loss repositioned the producer.
     pub repositions: u64,
     /// Frames the device filled with silence because its queue ran dry.
@@ -197,6 +200,7 @@ struct Pump {
     decoded: u64,
     pushed: u64,
     discarded: u64,
+    lost_samples: u64,
     repositions: u64,
     errors: u64,
     declared: u64,
@@ -254,6 +258,7 @@ impl Pump {
             decoded: 0,
             pushed: 0,
             discarded: 0,
+            lost_samples: 0,
             repositions: 0,
             errors: 0,
             declared: 0,
@@ -288,6 +293,7 @@ impl Pump {
             decoded: self.decoded,
             pushed: self.pushed,
             discarded: self.discarded,
+            lost: self.lost_samples,
             repositions: self.repositions,
             underruns: self.underruns(),
             end_underruns: self
@@ -423,7 +429,7 @@ impl Pump {
         self.started = false;
         self.underruns_at_end = None;
         let lost_queued = self.sink.queued() as u64;
-        self.discarded = self.discarded.saturating_add(lost_queued);
+        self.lost_samples = self.lost_samples.saturating_add(lost_queued);
         // Resume at the media position the device actually consumed, so heard
         // sound is neither repeated nor skipped. The position follows the last
         // seek and the rate conversion, not a count since the movie opened.
@@ -1075,6 +1081,19 @@ mod tests {
         assert!(pump.exhausted);
         assert_eq!(sink.queued(), 0);
         assert!(!sink.playing.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_device_loss_counts_queued_samples_as_lost_not_discarded() {
+        let (mut pump, sink) = pump(1_000_000, 1_920, 24_000);
+        pump.retune(48_000, 1);
+        pump.playing = true;
+        pump.fill();
+        let queued = sink.queued() as u64;
+        assert!(queued > 0);
+        pump.lost("test", 0, 0);
+        assert_eq!(pump.lost_samples, queued);
+        assert_eq!(pump.discarded, 0);
     }
 
     #[test]

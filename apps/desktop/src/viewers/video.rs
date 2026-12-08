@@ -1224,13 +1224,14 @@ fn log_reconcile(
     };
     let declared_seconds = audio.declared as f64 / f64::from(audio.source_rate.max(1));
     log::debug!(
-        "reconcile audio records={} decoded_samples={} pushed={} played={} queued={} discarded={} repositions={} device_underruns={} end_underruns={} clock_fallbacks={clock_fallbacks} reopens={} errors={} declared_samples={} source_rate={} device_rate={} played_s={device_seconds:.3} declared_s={declared_seconds:.3} stall_ms={}",
+        "reconcile audio records={} decoded_samples={} pushed={} played={} queued={} discarded={} lost={} repositions={} device_underruns={} end_underruns={} clock_fallbacks={clock_fallbacks} reopens={} errors={} declared_samples={} source_rate={} device_rate={} played_s={device_seconds:.3} declared_s={declared_seconds:.3} stall_ms={}",
         audio.records,
         audio.decoded,
         audio.pushed,
         audio.played,
         audio.queued,
         audio.discarded,
+        audio.lost,
         audio.repositions,
         audio.underruns,
         audio.end_underruns,
