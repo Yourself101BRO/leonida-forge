@@ -1432,14 +1432,30 @@ fn run(
     let workers = pipeline::workers_for(None, (info.width, info.height));
     let rate = info.rate.unwrap_or(30.0).max(1.0);
     let queue = ((PREBUFFER.as_secs_f64() * rate).ceil() as usize).clamp(2, 16);
-    let frames = (queue + workers + 1).max(pipeline::DEFAULT_FRAMES);
+    // A frame the pool would spend more than its largest budget on is refused
+    // instead of multiplied by the frame count.
+    let native = (info.width, info.height);
+    let each = pipeline::frame_bytes(native, output);
+    if each > pipeline::MAX_FRAME_BYTES {
+        let _ = messages.try_send(Message::Failed(format!(
+            "a {}x{} frame holds {each} bytes, more than the {} byte limit",
+            info.width,
+            info.height,
+            pipeline::MAX_FRAME_BYTES
+        )));
+        return;
+    }
+    let frames = pipeline::pool_frames(workers, queue, native, output, pipeline::DEFAULT_BUDGET);
+    let pool = pipeline::pool_bytes(frames, native, output);
     let mut converter = Converter::start(Config {
         workers,
         frames,
         queue,
         target: output,
     });
-    log::debug!("pipeline workers={workers} frames={frames} queue={queue} output={output:?}");
+    log::debug!(
+        "pipeline workers={workers} frames={frames} queue={queue} output={output:?} frame_bytes={each} pool_bytes={pool}"
+    );
 
     let volume = 1.0f32;
     let muted = false;

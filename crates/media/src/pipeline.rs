@@ -26,6 +26,61 @@ pub const DEFAULT_FRAMES: usize = 6;
 /// Default number of frames waiting to be converted.
 pub const DEFAULT_QUEUE: usize = 4;
 
+/// Bytes the pool's frames may hold together, decoded and converted.
+pub const DEFAULT_BUDGET: u64 = 1024 << 20;
+
+/// The largest single frame the pool will hold, decoded plus converted.
+///
+/// Every plane is four bytes a pixel, so an 8192x8192 picture costs 256 MiB and
+/// a conversion of the same size doubles that. A payload that declares more is
+/// refused when it is opened, rather than letting the frame count multiply it.
+pub const MAX_FRAME_BYTES: u64 = 512 << 20;
+
+/// Bytes one frame costs while it is in the pool: its decoded pixels and the
+/// converted pixels that carry it to the window.
+///
+/// The conversion writes its own buffer even when the output keeps the native
+/// size, so both are counted.
+pub fn frame_bytes(native: (u32, u32), target: Option<(u32, u32)>) -> u64 {
+    let pixels = |(width, height): (u32, u32)| {
+        u64::from(width)
+            .saturating_mul(u64::from(height))
+            .saturating_mul(4)
+    };
+    pixels(native).saturating_add(pixels(target.unwrap_or(native)))
+}
+
+/// How many frames the pool may hold within `budget` bytes.
+///
+/// The count the pipeline asks for is `queue + workers + 1`, at least
+/// [`DEFAULT_FRAMES`]. A large frame shrinks it until the pool fits the budget.
+/// Three frames are the fewest a decode, a conversion and a presentation need,
+/// and a frame larger than the whole budget still gets them: the frame itself
+/// is capped at [`MAX_FRAME_BYTES`] before the pool is started.
+pub fn pool_frames(
+    workers: usize,
+    queue: usize,
+    native: (u32, u32),
+    target: Option<(u32, u32)>,
+    budget: u64,
+) -> usize {
+    let wanted = queue
+        .saturating_add(workers)
+        .saturating_add(1)
+        .max(DEFAULT_FRAMES);
+    let each = frame_bytes(native, target);
+    if each == 0 {
+        return wanted;
+    }
+    let fits = usize::try_from(budget / each).unwrap_or(usize::MAX);
+    wanted.min(fits).max(3)
+}
+
+/// Bytes `frames` frames of this size can hold together.
+pub fn pool_bytes(frames: usize, native: (u32, u32), target: Option<(u32, u32)>) -> u64 {
+    frame_bytes(native, target).saturating_mul(frames as u64)
+}
+
 /// How many conversion workers an output size justifies.
 ///
 /// Conversion is memory bound, so a few workers saturate the bus; more only
@@ -324,6 +379,59 @@ fn work(state: &Arc<(Mutex<State>, Condvar)>, results: &Sender<Converted>) {
 mod tests {
     use super::*;
     use lforge_bink2::Plane;
+
+    #[test]
+    fn a_frame_costs_its_decoded_and_converted_pixels() {
+        // 1920x1080 four-byte pixels, decoded and converted.
+        assert_eq!(frame_bytes((1920, 1080), None), 16_588_800);
+        assert_eq!(
+            frame_bytes((3840, 2160), Some((1920, 1080))),
+            33_177_600 + 8_294_400
+        );
+        // Keeping the native size still needs both buffers.
+        assert_eq!(frame_bytes((3840, 2160), Some((3840, 2160))), 66_355_200);
+    }
+
+    #[test]
+    fn a_frame_size_that_cannot_be_multiplied_saturates() {
+        let huge = (u32::MAX, u32::MAX);
+        assert_eq!(frame_bytes(huge, None), u64::MAX);
+        assert_eq!(frame_bytes(huge, Some(huge)), u64::MAX);
+        assert!(pool_frames(3, 5, huge, None, DEFAULT_BUDGET) >= 3);
+        assert_eq!(pool_bytes(4, huge, None), u64::MAX);
+    }
+
+    #[test]
+    fn a_four_k_pool_keeps_the_frames_the_pipeline_asks_for() {
+        let size = (3840, 2160);
+        assert_eq!(frame_bytes(size, Some(size)), 66_355_200);
+        assert_eq!(pool_frames(3, 5, size, Some(size), DEFAULT_BUDGET), 9);
+        assert!(pool_bytes(9, size, Some(size)) <= DEFAULT_BUDGET);
+    }
+
+    #[test]
+    fn a_larger_frame_shrinks_the_pool_to_the_budget() {
+        // 8K native converted to 8K.
+        let size = (7680, 4320);
+        let frames = pool_frames(3, 5, size, Some(size), DEFAULT_BUDGET);
+        assert!(frames < 9, "the budget must bind: {frames}");
+        assert!(frames >= 3);
+        assert!(pool_bytes(frames, size, Some(size)) <= DEFAULT_BUDGET);
+        // One more frame would not fit.
+        assert!(pool_bytes(frames + 1, size, Some(size)) > DEFAULT_BUDGET);
+    }
+
+    #[test]
+    fn a_frame_larger_than_the_budget_still_leaves_the_three_stages_room() {
+        let size = (20_000, 20_000);
+        assert!(frame_bytes(size, None) > DEFAULT_BUDGET);
+        assert_eq!(pool_frames(3, 5, size, None, DEFAULT_BUDGET), 3);
+    }
+
+    #[test]
+    fn an_empty_frame_size_does_not_shrink_the_pool() {
+        assert_eq!(pool_frames(3, 5, (0, 0), None, DEFAULT_BUDGET), 9);
+    }
 
     fn frame(value: u8) -> VideoFrame {
         VideoFrame::from_planes(
