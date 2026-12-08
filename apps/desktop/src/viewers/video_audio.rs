@@ -113,8 +113,10 @@ pub struct AudioTotals {
     pub repositions: u64,
     /// Frames the device filled with silence because its queue ran dry.
     pub underruns: u64,
-    /// Frames of the final device buffer padded with silence after the last
-    /// real sample. This is the end of the stream, not starvation.
+    /// Frames of the final device buffer padded with silence after the track's
+    /// own end. Only callbacks after the source reported its end are counted
+    /// here; silence after a decode or channel-mapping error is starvation, and
+    /// that run reports the error that caused it.
     pub end_underruns: u64,
     /// Decode or read errors.
     pub errors: u64,
@@ -186,6 +188,10 @@ struct Pump {
     source_channels: u16,
     playing: bool,
     exhausted: bool,
+    /// Whether `exhausted` came from the source reporting its own end rather
+    /// than from an error that cut the track short. Only the first is followed
+    /// by unavoidable silence.
+    eof: bool,
     /// Device frames consumed before the current device was opened.
     played_base: u64,
     /// Source sample the device count `origin_device` belongs to. Together
@@ -248,6 +254,7 @@ impl Pump {
             source_channels: 1,
             playing: false,
             exhausted: false,
+            eof: false,
             played_base: 0,
             origin_source: 0,
             origin_device: 0,
@@ -331,6 +338,7 @@ impl Pump {
         self.underruns_at_end = None;
         self.generation = generation;
         self.exhausted = false;
+        self.eof = false;
         match self.source.seek(track, sample) {
             Ok(actual) => {
                 let at = self.played();
@@ -396,6 +404,7 @@ impl Pump {
                 }
                 Ok(None) => {
                     self.exhausted = true;
+                    self.eof = true;
                     break;
                 }
                 Err(reason) => {
@@ -406,7 +415,7 @@ impl Pump {
                 }
             }
         }
-        if self.exhausted && self.underruns_at_end.is_none() {
+        if self.exhausted && self.eof && self.underruns_at_end.is_none() {
             self.underruns_at_end = Some(self.underruns());
         }
         // The stream starts only with sound behind it. Starting it on an empty
@@ -450,6 +459,7 @@ impl Pump {
         self.origin_device = played;
         self.resampler.reset();
         self.exhausted = false;
+        self.eof = false;
         self.repositions = self.repositions.saturating_add(1);
     }
 }
@@ -843,6 +853,11 @@ mod tests {
         fn fill(&self, frames: usize) {
             self.queued.fetch_add(frames, Ordering::Relaxed);
         }
+
+        /// Records device callbacks that found nothing to play.
+        fn starve(&self, callbacks: u64) {
+            self.underruns.fetch_add(callbacks, Ordering::Relaxed);
+        }
     }
 
     impl Sink for FakeSink {
@@ -948,6 +963,40 @@ mod tests {
         }
     }
 
+    /// A source that reports the end of the track with an error, not a stop.
+    struct FailingBlocks {
+        left: u64,
+    }
+
+    impl Blocks for FailingBlocks {
+        fn is_available(&self, _: usize) -> bool {
+            true
+        }
+        fn declared_total(&mut self, _: usize) -> Result<u64, String> {
+            Ok(0)
+        }
+        fn seek(&mut self, _: usize, sample: u64) -> Result<u64, String> {
+            Ok(sample)
+        }
+        fn pull(&mut self, _: usize, out: &mut AudioFrame) -> Result<Option<AudioBlock>, String> {
+            out.data.clear();
+            out.samples = 0;
+            if self.left == 0 {
+                return Err("injected decode failure".to_string());
+            }
+            self.left -= 1;
+            out.samples = 1_920;
+            out.channels = 1;
+            out.data.resize(1_920, 0.0);
+            Ok(Some(AudioBlock {
+                frame: 0,
+                sample: 0,
+                samples: 1_920,
+                trimmed: 0,
+            }))
+        }
+    }
+
     /// A pump with a fake sink and a fake record source, at a matching rate.
     fn pump(total: u64, per_block: usize, capacity: usize) -> (Pump, Arc<FakeSink>) {
         let sink = Arc::new(FakeSink::new(capacity));
@@ -1005,6 +1054,97 @@ mod tests {
             0,
         );
         (pump, sink)
+    }
+
+    #[test]
+    fn only_the_sources_own_end_makes_trailing_silence_a_tail() {
+        // A track that ends by itself: the first fill sees the end, and the
+        // queue is still full, so nothing has underrun yet.
+        let (mut pump, sink) = pump(3_000, 1_920, 24_000);
+        pump.retune(48_000, 1);
+        pump.playing = true;
+        pump.fill();
+        assert!(pump.eof);
+        assert_eq!(pump.underruns_at_end, Some(0));
+        // Draining the queue and letting the device starve is the tail.
+        sink.play(sink.queued() as u64);
+        sink.starve(120);
+        let totals = pump.totals();
+        assert_eq!(totals.underruns, 120);
+        assert_eq!(totals.end_underruns, 120);
+    }
+
+    #[test]
+    fn a_track_cut_short_by_an_error_reports_starvation_not_a_tail() {
+        let sink = Arc::new(FakeSink::new(24_000));
+        struct Shared(Arc<FakeSink>);
+        impl Sink for Shared {
+            fn rate(&self) -> u32 {
+                self.0.rate()
+            }
+            fn channels(&self) -> u16 {
+                self.0.channels()
+            }
+            fn name(&self) -> &str {
+                self.0.name()
+            }
+            fn id(&self) -> &str {
+                self.0.id()
+            }
+            fn push(&self, frames: &[f32]) -> usize {
+                self.0.push(frames)
+            }
+            fn queued(&self) -> usize {
+                self.0.queued()
+            }
+            fn capacity(&self) -> usize {
+                self.0.capacity()
+            }
+            fn played(&self) -> u64 {
+                self.0.played()
+            }
+            fn underruns(&self) -> u64 {
+                self.0.underruns()
+            }
+            fn reset_played(&self) {
+                self.0.reset_played()
+            }
+            fn set_playing(&self, playing: bool) {
+                self.0.set_playing(playing)
+            }
+            fn set_volume(&self, volume: f32) {
+                self.0.set_volume(volume)
+            }
+            fn set_muted(&self, muted: bool) {
+                self.0.set_muted(muted)
+            }
+            fn clear(&self) {
+                self.0.clear()
+            }
+            fn lost(&self) -> Option<String> {
+                self.0.lost()
+            }
+        }
+        // The source fails after one record, so the track is cut short.
+        let mut pump = Pump::new(
+            Box::new(Shared(Arc::clone(&sink))),
+            Box::new(FailingBlocks { left: 1 }),
+            0,
+        );
+        pump.retune(48_000, 1);
+        pump.playing = true;
+        pump.fill();
+        assert!(pump.exhausted);
+        assert!(!pump.eof, "an error is not the source's own end");
+        assert_eq!(pump.errors, 1);
+        sink.play(sink.queued() as u64);
+        sink.starve(80);
+        let totals = pump.totals();
+        assert_eq!(totals.underruns, 80);
+        assert_eq!(
+            totals.end_underruns, 0,
+            "silence after a truncated track is starvation"
+        );
     }
 
     #[test]
