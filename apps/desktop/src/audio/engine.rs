@@ -633,6 +633,9 @@ mod tests {
         fn played(&self) -> u64 {
             *self.played.lock().unwrap()
         }
+        fn underruns(&self) -> u64 {
+            0
+        }
         fn reset_played(&self) {
             *self.played.lock().unwrap() = 0;
         }

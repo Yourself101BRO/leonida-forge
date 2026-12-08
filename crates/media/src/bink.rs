@@ -3,8 +3,14 @@
 //! The session owns the decoder and the container view, and is driven one frame
 //! at a time by the caller. It holds no window, no device and no thread, so the
 //! desktop can run it on a worker and tests can step it directly.
+//!
+//! Sound has its own session, [`AudioProducer`]. It decodes the same payload
+//! with its own index, cursors and decoders, so audio does not wait for a
+//! video decode. The two only share the read-only source, through positional
+//! reads on the same file handle, and never a lock held during a decode.
 
 use std::fmt;
+use std::sync::Arc;
 
 use lforge_bink2::{AudioConfig, AudioDecoder, AudioFrame, VideoConfig, VideoDecoder, VideoFrame};
 use lforge_rage9::kb2::{self, AudioTrack, Container, Index, Limits, PayloadSource};
@@ -120,16 +126,28 @@ impl Info {
 /// by the index and one frame; memory is for callers that already hold the
 /// bytes.
 pub enum Payload {
-    /// Bytes already in memory.
-    Memory(Vec<u8>),
-    /// An owned, seekable file.
+    /// Bytes already in memory, shared so a second reader does not copy them.
+    Memory(Arc<Vec<u8>>),
+    /// An owned, seekable file. Cloning shares the handle and keeps its own
+    /// position, because every read is positional.
     File(lforge_binary::Source),
 }
 
 impl Payload {
     /// Copies a slice into an owned payload.
     pub fn from_slice(bytes: &[u8]) -> Self {
-        Self::Memory(bytes.to_vec())
+        Self::Memory(Arc::new(bytes.to_vec()))
+    }
+
+    /// A second reader over the same bytes, without copying a file payload.
+    ///
+    /// A file source shares the open handle and reads positionally, so the
+    /// copy is cheap and the two readers do not disturb each other.
+    pub fn duplicate(&self) -> Self {
+        match self {
+            Self::Memory(bytes) => Self::Memory(Arc::clone(bytes)),
+            Self::File(source) => Self::File(source.clone()),
+        }
     }
 
     /// Takes over a file opened for reading and keeps it open for the movie's
@@ -158,7 +176,7 @@ impl PayloadSource for Payload {
 
     fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), kb2::Error> {
         match self {
-            Self::Memory(bytes) => (&mut &bytes[..]).read_exact_at(offset, buf),
+            Self::Memory(bytes) => (&mut bytes.as_slice()).read_exact_at(offset, buf),
             Self::File(source) => source.read_exact_at(offset, buf),
         }
     }
@@ -450,13 +468,389 @@ impl Movie {
         Ok(out.samples)
     }
 
-    /// The sample count the container claims for one record, which the decoder
-    /// has to agree with for the track to stay aligned.
+    /// The sample frames the container claims for one record, which the
+    /// decoder has to agree with for the track to stay aligned.
     pub fn declared_samples(&self, track: usize, record: &[u8]) -> Option<u32> {
+        Self::declared_record_frames(self.info.tracks.get(track)?.channels, record)
+    }
+
+    /// The first four bytes of a record hold its decoded size in bytes, which
+    /// is a sample-frame count only after dividing by the frame width.
+    fn declared_record_frames(channels: u16, record: &[u8]) -> Option<u32> {
         let bytes = record.get(..4)?;
         let decoded = u32::from_le_bytes(bytes.try_into().ok()?);
-        let channels = self.info.tracks.get(track)?.channels;
-        Some(decoded / u32::from(channels))
+        Some(declared_frames(channels, decoded) as u32)
+    }
+
+    /// A second reader over the same bytes, for an independent audio session.
+    ///
+    /// Opening the producer on its own thread needs only this, so no decoder
+    /// handle ever crosses a thread boundary.
+    pub fn duplicate_payload(&self) -> Payload {
+        self.payload.duplicate()
+    }
+
+    /// An independent audio session over the same payload.
+    ///
+    /// The producer carries its own index, payload cursor and decoders, so it
+    /// can run on its own thread while the video decoder works. Nothing is
+    /// copied from the payload and no lock is taken for the lifetime of a
+    /// decode: a file payload shares the open handle and every read is
+    /// positional.
+    pub fn audio_producer(&self) -> Result<AudioProducer, Error> {
+        AudioProducer::open(self.payload.duplicate(), self.index.clone())
+    }
+}
+
+/// The record that contains `sample`, and that record's own start.
+///
+/// Offsets are cumulative and never decrease; a record that carries no samples
+/// has the same start as the one after it, so the search takes the last record
+/// whose start is not past the sample.
+fn record_at(offsets: &[u64], sample: u64) -> (usize, u64) {
+    let first_after = offsets.partition_point(|&offset| offset <= sample);
+    let record = first_after
+        .saturating_sub(1)
+        .min(offsets.len().saturating_sub(2));
+    (record, offsets.get(record).copied().unwrap_or(0))
+}
+
+/// Sample frames a record's decoded-byte count stands for.
+///
+/// The leading word counts decoded bytes, not samples: one sample frame is
+/// `channels * 2` bytes of `i16`.
+fn declared_frames(channels: u16, decoded: u32) -> u64 {
+    u64::from(decoded / (u32::from(channels.max(1)) * 2))
+}
+
+/// How many records are decoded and discarded before a seek target.
+///
+/// Bink audio is a lapped transform: a record's first window can depend on the
+/// state the previous records built. Resetting the decoder at the target would
+/// start that window from silence, so the seek starts a few records earlier
+/// and drops their output, exactly as the sequential path would have used
+/// them.
+const PREROLL_RECORDS: u32 = 2;
+
+/// One decoded audio block, positioned on the track's own sample timeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioBlock {
+    /// Frame whose record produced the block.
+    pub frame: u32,
+    /// Sample frame the first emitted sample belongs to.
+    pub sample: u64,
+    /// Sample frames emitted after trimming, per channel.
+    pub samples: usize,
+    /// Sample frames dropped from the front to honour a seek.
+    pub trimmed: u64,
+}
+
+impl AudioBlock {
+    /// Samples the record decoded before trimming.
+    pub fn decoded(&self) -> u64 {
+        self.samples as u64 + self.trimmed
+    }
+}
+
+/// A separate audio decoding session over one payload.
+///
+/// Records are produced in container order and carry the sample position the
+/// container's own record sizes give them. [`AudioProducer::seek`] positions
+/// the session at an exact sample frame; the first block it returns starts
+/// there, after a short preroll is decoded and trimmed away. That is the only
+/// way to honour a seek: the record that contains a time is not the frame that
+/// carries it, because a record's samples are cumulative, not frame-aligned.
+pub struct AudioProducer {
+    index: Index,
+    payload: Payload,
+    packet: Vec<u8>,
+    decoders: Vec<Option<AudioDecoder>>,
+    scratch: AudioFrame,
+    /// Frame whose record is produced next.
+    next: u32,
+    /// Sample frame the next decoded sample belongs to.
+    emitted: u64,
+    /// Sample frames still to drop from the front of the next output.
+    trim: u64,
+    /// Declared sample offsets per track: `offsets[f]` is the sample frame the
+    /// record at frame `f` starts at. Built on the first seek.
+    offsets: Vec<Option<Vec<u64>>>,
+    /// Declared total sample frames per track, filled with `offsets`.
+    declared: Vec<u64>,
+    /// Sample frames actually decoded per track.
+    decoded: Vec<u64>,
+}
+
+impl AudioProducer {
+    /// Parses the container and opens the audio decoders.
+    ///
+    /// This is what an audio thread calls with a duplicated payload, so the
+    /// container index is read there and no decoder handle is moved between
+    /// threads.
+    pub fn from_payload(mut payload: Payload, limits: &Limits) -> Result<Self, Error> {
+        let index = Index::parse(&mut payload, limits)?;
+        Self::open(payload, index)
+    }
+
+    /// Opens a session over the payload, keeping its own decoders.
+    pub fn open(payload: Payload, index: Index) -> Result<Self, Error> {
+        let header = *index.header();
+        let mut decoders = Vec::with_capacity(index.audio_tracks().len());
+        for track in index.audio_tracks() {
+            let opened = AudioDecoder::open(&AudioConfig {
+                dct: track.dct,
+                sample_rate: u32::from(track.rate),
+                channels: track.channels,
+                codec_tag: header.codec_tag,
+            })
+            .ok();
+            decoders.push(opened);
+        }
+        let tracks = index.audio_tracks().len();
+        Ok(Self {
+            index,
+            payload,
+            packet: Vec::new(),
+            decoders,
+            scratch: AudioFrame::default(),
+            next: 0,
+            emitted: 0,
+            trim: 0,
+            offsets: vec![None; tracks],
+            declared: vec![0; tracks],
+            decoded: vec![0; tracks],
+        })
+    }
+
+    pub fn tracks(&self) -> &[AudioTrack] {
+        self.index.audio_tracks()
+    }
+
+    pub fn frame_count(&self) -> u32 {
+        self.index.frame_count()
+    }
+
+    /// Whether the selected track has a usable decoder.
+    pub fn is_available(&self, track: usize) -> bool {
+        self.decoders.get(track).is_some_and(Option::is_some)
+    }
+
+    /// Sample frames decoded so far for one track.
+    pub fn decoded_total(&self, track: usize) -> u64 {
+        self.decoded.get(track).copied().unwrap_or(0)
+    }
+
+    /// Sample frames the container declares for one track, which is its real
+    /// duration on the audio timeline. Building the table reads one record
+    /// header per frame, so it is done once per track and cached.
+    pub fn declared_total(&mut self, track: usize) -> Result<u64, Error> {
+        self.build_offsets(track)?;
+        Ok(self.declared.get(track).copied().unwrap_or(0))
+    }
+
+    /// Byte range of one track's record inside a frame, and the track's channel
+    /// count. An empty range means the frame carries no record for the track.
+    fn record_range(
+        &mut self,
+        track: usize,
+        frame: u32,
+    ) -> Result<(std::ops::Range<usize>, usize), Error> {
+        let extent = self.index.extent(frame)?;
+        let len = usize::try_from(extent.len)
+            .map_err(|_| Error::Container(kb2::Error::Invalid("frame too large".to_string())))?;
+        if self.packet.len() < len {
+            self.packet
+                .try_reserve_exact(len - self.packet.len())
+                .map_err(|err| {
+                    Error::Container(kb2::Error::Invalid(format!(
+                        "not enough memory for the {len} byte frame: {err}"
+                    )))
+                })?;
+        }
+        self.packet.resize(len, 0);
+        self.payload.read_exact_at(extent.start, &mut self.packet)?;
+        let layout = self.index.frame_layout(extent, &self.packet)?;
+        let range = layout.audio.get(track).cloned().unwrap_or(0..0);
+        let channels = self
+            .index
+            .audio_tracks()
+            .get(track)
+            .map_or(0, |track| usize::from(track.channels));
+        Ok((range, channels))
+    }
+
+    /// Builds the declared sample-offset table for one track.
+    ///
+    /// The size is the first four bytes of a record, so a table costs one to
+    /// three positional reads per frame and never the frame payload. The table
+    /// is the container's own statement of where each record begins, which is
+    /// what a seek must follow: the record carrying a frame is not aligned to
+    /// that frame, because a record can hold many blocks of samples.
+    fn build_offsets(&mut self, track: usize) -> Result<(), Error> {
+        if self.offsets.get(track).is_some_and(Option::is_some) {
+            return Ok(());
+        }
+        let tracks = self.index.audio_tracks().len();
+        if track >= tracks {
+            return Err(Error::NoSuchTrack(track));
+        }
+        let frames = self.index.frame_count();
+        let mut offsets = Vec::with_capacity(frames as usize + 1);
+        let mut at = 0u64;
+        offsets.push(0);
+        let mut header = [0u8; 4];
+        for frame in 0..frames {
+            let extent = self.index.extent(frame)?;
+            let mut cursor = extent.start;
+            let end = extent.start + extent.len;
+            let mut decoded = 0u32;
+            for slot in 0..=track {
+                if cursor + 4 > end {
+                    return Err(Error::Container(kb2::Error::Invalid(format!(
+                        "frame {frame} track {slot} record has no size inside the frame"
+                    ))));
+                }
+                // The four bytes at a record's start are its stored length.
+                // The track's own four bytes follow that prefix and hold the
+                // decoded size, which is what the timeline is measured in.
+                self.payload.read_exact_at(cursor, &mut header)?;
+                let size = u32::from_le_bytes(header);
+                if cursor + 4 + u64::from(size) > end {
+                    return Err(Error::Container(kb2::Error::Invalid(format!(
+                        "frame {frame} track {slot} record ends past the frame"
+                    ))));
+                }
+                if slot == track && size >= 4 {
+                    self.payload.read_exact_at(cursor + 4, &mut header)?;
+                    decoded = u32::from_le_bytes(header);
+                }
+                cursor += 4 + u64::from(size);
+            }
+            let channels = self.index.audio_tracks()[track].channels;
+            at += declared_frames(channels, decoded);
+            offsets.push(at);
+        }
+        self.declared[track] = at;
+        self.offsets[track] = Some(offsets);
+        Ok(())
+    }
+
+    /// Recreates one track's decoder, which a seek or a track change needs.
+    pub fn reset_track(&mut self, track: usize) {
+        if track >= self.decoders.len() {
+            return;
+        }
+        let header = *self.index.header();
+        let Some(info) = self.index.audio_tracks().get(track).copied() else {
+            return;
+        };
+        self.decoders[track] = AudioDecoder::open(&AudioConfig {
+            dct: info.dct,
+            sample_rate: u32::from(info.rate),
+            channels: info.channels,
+            codec_tag: header.codec_tag,
+        })
+        .ok();
+        self.scratch = AudioFrame::default();
+    }
+
+    /// Positions the track so the next produced sample is exactly `sample`.
+    ///
+    /// Returns the sample frame the next block starts at, which is `sample`
+    /// unless the request is past the end of the track. A short preroll is
+    /// decoded and dropped so a lapped transform starts from the state the
+    /// sequential path would have had.
+    pub fn seek(&mut self, track: usize, sample: u64) -> Result<u64, Error> {
+        let total = self.declared_total(track)?;
+        let sample = sample.min(total);
+        self.reset_track(track);
+        self.trim = 0;
+        let frames = self.frame_count();
+        let offsets = self
+            .offsets
+            .get(track)
+            .and_then(Option::as_ref)
+            .ok_or(Error::NoSuchTrack(track))?;
+        // The record that contains the sample. At or past the declared end the
+        // position is the last record that starts before it, so its samples
+        // beyond the declaration are still decoded instead of truncated.
+        let record = if sample < total {
+            record_at(offsets, sample).0
+        } else {
+            offsets
+                .partition_point(|&offset| offset < total)
+                .saturating_sub(1)
+        }
+        .min(frames.saturating_sub(1) as usize);
+        // Start a few records earlier so the lapped transform has its state.
+        let start = record.saturating_sub(PREROLL_RECORDS as usize);
+        let base = offsets[start];
+        self.next = start as u32;
+        self.emitted = base;
+        self.trim = sample.saturating_sub(base);
+        Ok(sample)
+    }
+
+    /// Decodes the next record of one track that carries samples, trimming the
+    /// front so the returned block starts on the requested sample.
+    ///
+    /// Returns `None` once no record is left. The decoder drains every frame a
+    /// record produces, so there is no delayed tail beyond the last record.
+    pub fn pull(
+        &mut self,
+        track: usize,
+        out: &mut AudioFrame,
+    ) -> Result<Option<AudioBlock>, Error> {
+        out.samples = 0;
+        out.data.clear();
+        if !self.is_available(track) {
+            return Err(Error::NoSuchTrack(track));
+        }
+        while self.next < self.frame_count() {
+            let frame = self.next;
+            let (range, channels) = self.record_range(track, frame)?;
+            self.next += 1;
+            if range.is_empty() {
+                continue;
+            }
+            let Self {
+                packet,
+                scratch,
+                decoders,
+                ..
+            } = self;
+            let decoder = decoders
+                .get_mut(track)
+                .and_then(Option::as_mut)
+                .ok_or(Error::NoSuchTrack(track))?;
+            drain_audio(decoder, scratch, channels, out)?;
+            decoder.send(&packet[range])?;
+            drain_audio(decoder, scratch, channels, out)?;
+            if out.samples == 0 {
+                continue;
+            }
+            let produced = out.samples as u64;
+            let start = self.emitted;
+            self.emitted += produced;
+            self.decoded[track] += produced;
+            let drop = self.trim.min(produced) as usize;
+            self.trim -= drop as u64;
+            if drop > 0 {
+                let width = channels.max(1);
+                out.data.drain(..drop * width);
+                out.samples -= drop;
+            }
+            if out.samples == 0 {
+                continue;
+            }
+            return Ok(Some(AudioBlock {
+                frame,
+                sample: start + drop as u64,
+                samples: out.samples,
+                trimmed: drop as u64,
+            }));
+        }
+        Ok(None)
     }
 }
 
@@ -562,5 +956,41 @@ mod tests {
                 .read_exact_at(bytes.len() as u64 - 2, &mut [0u8; 8])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn declared_frames_are_sample_frames_not_bytes() {
+        // A stereo record of 36,480 sample frames is 36,480 * 2 * 2 bytes.
+        assert_eq!(declared_frames(2, 36_480 * 2 * 2), 36_480);
+        assert_eq!(declared_frames(1, 1_920 * 2), 1_920);
+    }
+
+    #[test]
+    fn a_sample_maps_to_the_record_that_contains_it() {
+        // Record 0 holds 36,480 frames, then 1,920 each, and record 3 is
+        // empty, so it starts where record 2 does.
+        let offsets = [0u64, 36_480, 38_400, 38_400, 40_320];
+        assert_eq!(record_at(&offsets, 0), (0, 0));
+        assert_eq!(record_at(&offsets, 36_479), (0, 0));
+        assert_eq!(record_at(&offsets, 36_480), (1, 36_480));
+        // Sample 40,319 is the last frame of record 2; an empty record 3 begins
+        // at the same sample, so either answer starts the search in the same
+        // place and the trim is taken from the cumulative table.
+        assert_eq!(record_at(&offsets, 40_319), (3, 38_400));
+        // The end of the table is not a record; seek clamps to the total first.
+        assert_eq!(record_at(&offsets, 40_320), (3, 38_400));
+    }
+
+    #[test]
+    fn a_duplicated_payload_shares_its_bytes() {
+        let payload = Payload::from_slice(&[1, 2, 3]);
+        let copy = payload.duplicate();
+        match (&payload, &copy) {
+            (Payload::Memory(left), Payload::Memory(right)) => {
+                assert!(std::sync::Arc::ptr_eq(left, right));
+            }
+            _ => panic!("a slice payload stays in memory"),
+        }
+        assert_eq!(Payload::len(&copy), 3);
     }
 }

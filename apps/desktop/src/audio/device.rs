@@ -41,6 +41,9 @@ pub trait Sink {
     fn capacity(&self) -> usize;
     /// Frames the device consumed since the last reset.
     fn played(&self) -> u64;
+    /// Frames the device had to fill with silence because the queue ran dry
+    /// while the stream was playing.
+    fn underruns(&self) -> u64;
     fn reset_played(&self);
     fn set_playing(&self, playing: bool);
     fn set_volume(&self, volume: f32);
@@ -356,6 +359,10 @@ impl Sink for Output {
 
     fn played(&self) -> u64 {
         self.shared.frames_played.load(Ordering::Relaxed)
+    }
+
+    fn underruns(&self) -> u64 {
+        self.shared.underruns.load(Ordering::Relaxed)
     }
 
     fn reset_played(&self) {

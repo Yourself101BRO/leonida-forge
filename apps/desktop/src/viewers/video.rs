@@ -23,13 +23,13 @@ use gpui::{
     Bounds, Context, Entity, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, Pixels, Point, Render, Task, Window, div, img, prelude::*, px, rgb,
 };
-use lforge_bink2::{AudioFrame, VideoFrame};
+use lforge_bink2::VideoFrame;
 use lforge_media::bink::{Info, Movie, Payload};
 use lforge_media::pipeline::{self, Config, Converted, Converter};
-use lforge_media::{Resampler, pixel};
+use lforge_media::pixel;
 use lforge_rage9::kb2::Limits;
 
-use crate::audio::{Output, Sink};
+use super::video_audio::{AudioTotals, AudioWorker, Transport as AudioTransport};
 use crate::explorer::Explorer;
 use crate::files::core_access::CoreAccess;
 use crate::files::{self, Access};
@@ -38,8 +38,6 @@ use crate::ui::theme;
 
 /// How often a status is published while nothing else changes.
 const PUBLISH_INTERVAL: Duration = Duration::from_millis(100);
-/// Sound queued ahead of the clock, so the device cannot run dry.
-const AUDIO_LEAD_MS: u64 = 200;
 /// How far ahead of the playback clock frames are decoded and converted.
 ///
 /// This is the pipeline's prebuffer: deep enough to hide one conversion, short
@@ -65,8 +63,12 @@ const RECOVERY_SPAN: Duration = Duration::from_secs(2);
 const CANVAS_DEBOUNCE: Duration = Duration::from_millis(200);
 /// Slack allowed before a frame is treated as not yet due.
 const PRESENT_SLACK: Duration = Duration::from_millis(2);
-/// How long the sound queued at the end of a movie may take to play out
-/// before the device is stopped anyway.
+/// How long the picture waits at an anchor for the producer's first fill
+/// before real time carries it, so a dead producer cannot freeze playback.
+const FIRST_FILL_GRACE: Duration = Duration::from_millis(250);
+/// How long the movie's picture may wait for a longer audio track to finish
+/// before the transport ends anyway. A longer wait would hold a finished movie
+/// open; a shorter one would truncate the tail.
 const TAIL_GRACE: Duration = Duration::from_secs(2);
 
 /// A decode stall the acceptance runs can inject, in milliseconds.
@@ -191,23 +193,6 @@ enum State {
         info: Box<Info>,
     },
     Failed(String),
-}
-
-/// One audio track's decoding state inside the worker.
-#[derive(Default)]
-struct AudioTrack {
-    frame: AudioFrame,
-    pending: Vec<f32>,
-    channels: u16,
-}
-
-impl AudioTrack {
-    /// Drops buffered samples and the decoded frame. The record cursor belongs
-    /// to the caller, which puts it back on the frame the media clock reached.
-    fn reset(&mut self) {
-        self.pending.clear();
-        self.frame = AudioFrame::default();
-    }
 }
 
 pub struct VideoViewer {
@@ -849,6 +834,39 @@ fn convert(
     .ok_or_else(|| "the decoded frame has no usable planes".to_string())
 }
 
+/// What the media clock needs from the audio producer.
+///
+/// The producer owns the device, so the picture reads published counters
+/// instead of the device: device frames consumed, frames still queued and the
+/// rate they are counted at. That is all the clock needs, and none of it can
+/// block the picture.
+trait AudioClock {
+    fn rate(&self) -> u32;
+    fn played(&self) -> u64;
+    fn queued(&self) -> usize;
+    /// Whether the stream has played out, so an empty queue is the end rather
+    /// than starvation.
+    fn ended(&self) -> bool;
+}
+
+impl AudioClock for AudioWorker {
+    fn rate(&self) -> u32 {
+        AudioWorker::rate(self)
+    }
+
+    fn played(&self) -> u64 {
+        AudioWorker::played(self)
+    }
+
+    fn queued(&self) -> usize {
+        AudioWorker::queued(self)
+    }
+
+    fn ended(&self) -> bool {
+        AudioWorker::ended(self)
+    }
+}
+
 /// Media time of the picture on screen.
 ///
 /// While audio plays, the device is the clock: media time is the anchor plus
@@ -862,13 +880,20 @@ struct Clock {
     origin: Duration,
     /// Device frames consumed at the anchor.
     played_base: u64,
+    /// Device frame rate the counter advances at.
+    rate: u32,
     /// Real time at the anchor.
     wall_base: Instant,
     /// Where media time was when the device ran dry, and when that happened.
     starved: Option<(Duration, Instant)>,
     /// Media time held while paused.
     frozen: Option<Duration>,
-    /// How often the device ran dry since the movie was opened.
+    /// Whether the device has carried any sound since the anchor. Before that
+    /// an empty queue means "not started", not "ran dry".
+    audio_seen: bool,
+    /// How often the queue ran dry since the movie was opened. This is the
+    /// picture falling back to real time, which is not the same as the device
+    /// inserting silence; the device reports that separately.
     underruns: u64,
 }
 
@@ -877,9 +902,11 @@ impl Clock {
         Self {
             origin: Duration::ZERO,
             played_base: 0,
+            rate: 0,
             wall_base: Instant::now(),
             starved: None,
             frozen: None,
+            audio_seen: false,
             underruns: 0,
         }
     }
@@ -888,13 +915,24 @@ impl Clock {
         self.underruns
     }
 
-    /// Fixes the media time at the anchor and takes the device's position.
-    fn anchor(&mut self, at: Duration, sink: Option<&dyn Sink>) {
+    /// Fixes the media time at an anchor and the device count it belongs to.
+    /// An acknowledgement carries both, so samples the device played between
+    /// the command and the anchor are counted exactly once.
+    fn anchor(&mut self, at: Duration, played: u64, rate: u32) {
         self.origin = at;
-        self.played_base = sink.map_or(0, |sink| sink.played());
+        self.played_base = played;
+        self.rate = rate;
         self.wall_base = Instant::now();
         self.starved = None;
         self.frozen = None;
+        self.audio_seen = false;
+    }
+
+    /// Anchors on the producer's live counters.
+    fn anchor_live(&mut self, at: Duration, audio: Option<&dyn AudioClock>) {
+        let played = audio.map_or(0, |audio| audio.played());
+        let rate = audio.map_or(0, |audio| audio.rate());
+        self.anchor(at, played, rate);
     }
 
     /// Holds the media time where it is, for a transport that is not playing.
@@ -908,43 +946,64 @@ impl Clock {
     }
 
     /// Holds the current media time while the transport is paused.
-    fn pause(&mut self, sink: Option<&dyn Sink>) {
-        self.frozen = Some(self.read(sink));
+    fn pause(&mut self, audio: Option<&dyn AudioClock>) {
+        self.frozen = Some(self.read(audio));
     }
 
     /// Continues from the held media time. The queued samples are still ahead
     /// of it, so the device and the clock restart together.
-    fn resume(&mut self, sink: Option<&dyn Sink>) {
+    fn resume(&mut self, audio: Option<&dyn AudioClock>) {
         if let Some(at) = self.frozen.take() {
-            self.anchor(at, sink);
+            self.anchor_live(at, audio);
         }
     }
 
-    /// Media time the device has consumed since the anchor.
-    fn device_value(&self, sink: &dyn Sink) -> Duration {
-        let rate = f64::from(sink.rate()).max(1.0);
-        let played = sink.played().saturating_sub(self.played_base) as f64 / rate;
+    /// Media time at a device frame count.
+    fn device_value(&self, played: u64) -> Duration {
+        let rate = f64::from(self.rate.max(1));
+        let played = played.saturating_sub(self.played_base) as f64 / rate;
         self.origin + Duration::from_secs_f64(played)
     }
 
-    fn read(&mut self, sink: Option<&dyn Sink>) -> Duration {
+    fn read(&mut self, audio: Option<&dyn AudioClock>) -> Duration {
         if let Some(at) = self.frozen {
             return at;
         }
-        let Some(sink) = sink else {
+        let Some(audio) = audio.filter(|audio| audio.rate() > 0) else {
             return self.origin + self.wall_base.elapsed();
         };
+        if audio.queued() > 0 || audio.played() > self.played_base {
+            self.audio_seen = true;
+        }
         // A device with nothing left to play cannot advance the clock. At the
-        // end of a movie, or after an underrun, real time carries the media
-        // time forward from wherever the two last agreed, so media time never
-        // slows down to match the picture and never runs backwards when the
-        // queue refills.
-        if sink.queued() == 0 {
+        // end of a movie, or after the queue ran dry, real time carries the
+        // media time forward from wherever the two last agreed, so media time
+        // never slows down to match the picture and never runs backwards when
+        // the queue refills.
+        if audio.queued() == 0 {
+            if audio.ended() {
+                // The stream played out. Its count is final, and real time
+                // carries any remainder to the movie's duration without
+                // counting silence that was never inserted.
+                return self
+                    .device_value(audio.played())
+                    .max(self.origin + self.wall_base.elapsed());
+            }
+            if !self.audio_seen {
+                // Nothing has been queued yet: the picture waits at the anchor
+                // for the producer's first fill. That is not starvation, and
+                // holding (rather than counting real time) keeps the clock from
+                // jumping back when the device starts. After a short grace the
+                // wall clock carries it, so a dead producer cannot freeze the
+                // picture.
+                let waited = self.wall_base.elapsed();
+                return self.origin + waited.saturating_sub(FIRST_FILL_GRACE);
+            }
             return match self.starved {
                 Some((at, since)) => at + since.elapsed(),
                 None => {
                     let at = self
-                        .device_value(sink)
+                        .device_value(audio.played())
                         .max(self.origin + self.wall_base.elapsed());
                     self.starved = Some((at, Instant::now()));
                     self.underruns += 1;
@@ -952,24 +1011,20 @@ impl Clock {
                 }
             };
         }
-        match self.starved {
-            Some((at, since)) => at + since.elapsed(),
-            None => self.device_value(sink),
+        if let Some((at, since)) = self.starved {
+            // The queue is filling again. Return to the device once its own
+            // count has caught up with the real-time reading, so the clock
+            // rejoins the sound without ever moving backwards.
+            let wall = at + since.elapsed();
+            let device = self.device_value(audio.played());
+            if device >= wall {
+                self.starved = None;
+                return device;
+            }
+            return wall;
         }
+        self.device_value(audio.played())
     }
-}
-
-/// Sends what the device queue refused and reports whether it can take a whole
-/// record. At most one record plus a partial tail is ever held, so a stalled
-/// device delays audio instead of growing the buffer.
-fn drain_audio(sink: &dyn Sink, audio: &mut AudioTrack, pushed: &mut u64) -> bool {
-    if !audio.pending.is_empty() {
-        let accepted = sink.push(&audio.pending);
-        let consumed = (accepted * usize::from(audio.channels)).min(audio.pending.len());
-        audio.pending.drain(..consumed);
-        *pushed += accepted as u64;
-    }
-    audio.pending.is_empty() && sink.queued() < sink.capacity() / 2
 }
 
 /// How much of the source resolution the picture is produced at.
@@ -1084,66 +1139,46 @@ fn show_converted(
     converted.frame
 }
 
-/// Opens the output device for one track, with the current volume and mute.
-fn open_sink(
-    info: &Info,
-    track: usize,
-    volume: f32,
-    muted: bool,
-) -> (Option<Box<dyn Sink>>, Option<Resampler>, u16) {
-    let Some(track) = info.tracks.get(track) else {
-        return (None, None, 0);
-    };
-    let Ok(output) = Output::open(u32::from(track.rate)) else {
-        return (None, None, track.channels);
-    };
-    // The device decides the rate it consumes; the track's own rate is
-    // converted to it instead of being played at the wrong speed.
-    let resampler = Resampler::new(u32::from(track.rate), output.rate(), track.channels);
-    output.set_volume(volume);
-    output.set_muted(muted);
-    (Some(Box::new(output)), Some(resampler), track.channels)
+/// Sample rate of one track, or zero when the movie has none.
+fn track_rate(info: &Info, track: usize) -> u32 {
+    info.tracks
+        .get(track)
+        .map_or(0, |track| u32::from(track.rate))
 }
 
-/// Rebuilds the resampler for a newly selected track at the rate the open
-/// device already consumes.
-fn switch_resampler(info: &Info, track: usize, device: u32) -> Option<Resampler> {
-    if device == 0 {
-        return None;
+/// The source sample a media time lands on for one track.
+fn sample_at(info: &Info, track: usize, at: Duration) -> u64 {
+    let rate = f64::from(track_rate(info, track));
+    (at.as_secs_f64() * rate).round().max(0.0) as u64
+}
+
+/// Media time of one source sample.
+fn time_at_sample(info: &Info, track: usize, sample: u64) -> Duration {
+    let rate = f64::from(track_rate(info, track).max(1));
+    Duration::from_secs_f64(sample as f64 / rate)
+}
+
+/// The transport the audio producer should follow.
+fn audio_transport(transport: Transport) -> AudioTransport {
+    match transport {
+        Transport::Playing => AudioTransport::Playing,
+        _ => AudioTransport::Paused,
     }
-    let track = info.tracks.get(track)?;
-    Some(Resampler::new(
-        u32::from(track.rate),
-        device,
-        track.channels,
-    ))
 }
 
 /// Anchors the media clock at `at` for a restarted timeline. A transport that is
 /// not playing holds the time there, so a paused seek or a movie that has only
 /// just loaded does not advance the movie's own time.
-fn anchor_clock(clock: &mut Clock, transport: Transport, at: Duration, sink: Option<&dyn Sink>) {
-    clock.anchor(at, sink);
+fn anchor_clock(
+    clock: &mut Clock,
+    transport: Transport,
+    at: Duration,
+    audio: Option<&dyn AudioClock>,
+) {
+    clock.anchor_live(at, audio);
     if transport != Transport::Playing {
         clock.hold(at);
     }
-}
-
-/// What the audio path produced and what the device did with it.
-#[derive(Default, Clone, Copy)]
-struct AudioCounts {
-    /// Records the decoder returned samples for.
-    records: u64,
-    /// Sample frames the decoder produced.
-    samples: u64,
-    /// Sample frames the device queue accepted.
-    pushed: u64,
-    /// Samples held back because the device queue was full.
-    tail: usize,
-    /// Times the device ran dry, so media time had to fall back to real time.
-    underruns: u64,
-    /// A decode stall an acceptance run asked for, if any.
-    stall: Option<Duration>,
 }
 
 /// Reports where every frame and every audio sample of a finished movie went.
@@ -1151,25 +1186,20 @@ struct AudioCounts {
 /// The frame counts are separate populations, so a reader can check that the
 /// movie's own count is the sum of what was decoded and what recovery skipped,
 /// and that every decoded frame is either shown, discarded for a stated reason,
-/// or still held. The audio counts separate what the decoder produced from what
-/// the device accepted and what it consumed, because those differ by the lead
-/// that is still queued when the picture ends.
+/// or still held. The audio counts separate what the decoder produced, what the
+/// device queue accepted, and what the device consumed; the device's own
+/// underrun count is reported apart from the picture's clock fallbacks, because
+/// only the first means silence was inserted.
+#[allow(clippy::too_many_arguments)]
 fn log_reconcile(
     ledger: &Ledger,
     recovery_skipped: u64,
     info: &Info,
-    audio: AudioCounts,
-    sink: Option<&dyn Sink>,
+    audio: AudioTotals,
+    clock_fallbacks: u64,
+    stall: Option<Duration>,
     status: &Status,
 ) {
-    let AudioCounts {
-        records,
-        samples,
-        pushed,
-        tail,
-        underruns,
-        stall,
-    } = audio;
     log::debug!(
         "reconcile frames={} decoded={} recovery_skipped={} shown={} late_dropped={} stale={} overtaken={} purged={} returned={} left={} repaints={} unsent={} accounted={} consistent={}",
         info.frame_count,
@@ -1187,13 +1217,29 @@ fn log_reconcile(
         ledger.total(),
         ledger.consistent()
     );
-    let rate = sink.map_or(0, |sink| sink.rate());
-    let played = sink.map_or(0, |sink| sink.played());
-    let queued = sink.map_or(0, |sink| sink.queued());
+    let device_seconds = if audio.device_rate > 0 {
+        audio.played as f64 / f64::from(audio.device_rate)
+    } else {
+        0.0
+    };
+    let declared_seconds = audio.declared as f64 / f64::from(audio.source_rate.max(1));
     log::debug!(
-        "reconcile audio records={records} decoded_samples={samples} pushed={pushed} played={played} queued={queued} tail_pending={tail} underruns={underruns} stall_ms={} device_rate={rate} track_rate={}",
-        stall.map_or(0, |stall| stall.as_millis()),
-        info.tracks.first().map_or(0, |track| track.rate)
+        "reconcile audio records={} decoded_samples={} pushed={} played={} queued={} discarded={} repositions={} device_underruns={} end_underruns={} clock_fallbacks={clock_fallbacks} reopens={} errors={} declared_samples={} source_rate={} device_rate={} played_s={device_seconds:.3} declared_s={declared_seconds:.3} stall_ms={}",
+        audio.records,
+        audio.decoded,
+        audio.pushed,
+        audio.played,
+        audio.queued,
+        audio.discarded,
+        audio.repositions,
+        audio.underruns,
+        audio.end_underruns,
+        audio.reopens,
+        audio.errors,
+        audio.declared,
+        audio.source_rate,
+        audio.device_rate,
+        stall.map_or(0, |stall| stall.as_millis())
     );
 }
 
@@ -1243,7 +1289,7 @@ fn log_starvation(
     converter: &Converter,
     due: Duration,
     now: Duration,
-    sink: Option<&dyn Sink>,
+    audio: Option<&dyn AudioClock>,
     held: bool,
 ) {
     log::debug!(
@@ -1255,8 +1301,8 @@ fn log_starvation(
         converter.idle_frames(),
         due.as_secs_f64(),
         now.as_secs_f64(),
-        sink.map_or(0, |sink| sink.played()),
-        sink.map_or(0, |sink| sink.queued()),
+        audio.map_or(0, |audio| audio.played()),
+        audio.map_or(0, |audio| audio.queued()),
     );
 }
 
@@ -1319,14 +1365,13 @@ fn run(
     });
     log::debug!("pipeline workers={workers} frames={frames} queue={queue} output={output:?}");
 
-    let mut volume = 1.0f32;
-    let mut muted = false;
+    let volume = 1.0f32;
+    let muted = false;
     let mut selected = 0usize;
-    let (mut sink, mut resampler, channels) = open_sink(&info, selected, volume, muted);
-    let mut audio = AudioTrack {
-        channels,
-        ..AudioTrack::default()
-    };
+    // The sound has its own thread, its own decoders and its own device over a
+    // duplicated payload. Spawning waits only for the device and the container
+    // index, never for a decode, and the picture never calls into it.
+    let audio = AudioWorker::spawn(movie.duplicate_payload(), &info, selected, volume, muted);
 
     let mut status = Status {
         transport: Transport::Paused,
@@ -1335,10 +1380,7 @@ fn run(
         duration: info.duration(),
         tracks: info.tracks.len(),
         selected,
-        device: sink
-            .as_ref()
-            .map(|sink| sink.name().to_string())
-            .unwrap_or_default(),
+        device: audio.device(),
         late: 0,
         dropped: 0,
         skipped: 0,
@@ -1386,23 +1428,18 @@ fn run(
     announce(&status);
 
     let mut clock = Clock::new();
-    anchor_clock(
-        &mut clock,
-        Transport::Paused,
-        info.time_of(movie.position()),
-        sink.as_deref(),
-    );
-    let mut audio_cursor = movie.position().saturating_sub(1);
-    let mut pushed_frames = 0u64;
-    let mut audio_records = 0u64;
-    let mut audio_samples = 0u64;
+    let paused_at = info.time_of(movie.position());
+    clock.anchor_live(paused_at, Some(&audio));
+    clock.hold(paused_at);
     let mut recovery_skipped = 0u64;
+    // Every transport command carries its own generation, so an answer the
+    // producer sends for an older one is recognised and ignored.
+    let mut transport_generation = 0u64;
     let mut published = Instant::now();
     let mut decode_total = Duration::ZERO;
     let mut convert_total = Duration::ZERO;
     let mut decoded = 0u32;
     let mut converted_count = 0u32;
-    let mut audio_total = Duration::ZERO;
     let mut cycle_total = Duration::ZERO;
     let mut wait_total = Duration::ZERO;
     let mut present_total = Duration::ZERO;
@@ -1415,12 +1452,11 @@ fn run(
     let mut generation = 0u64;
     let mut pending: BTreeMap<u32, Converted> = BTreeMap::new();
     let mut retry: Option<(u64, u32, Duration, VideoFrame, Duration)> = None;
-    let mut reopen_at = Instant::now();
     let mut starved_at: Option<Instant> = None;
-    // When the picture ended, so the audio tail is not waited for forever.
-    let mut ended_at: Option<Instant> = None;
-    // Whether the device has been stopped after that tail played out.
-    let mut tail_stopped = false;
+    // When the picture reached the end of its own timeline, so a longer audio
+    // track is not waited for forever.
+    let mut timeline_done_at: Option<Instant> = None;
+    let mut tail_warned = false;
     let mut stalls = 0u64;
     let mut presented_count = 0u32;
     let mut beat_at = Instant::now();
@@ -1434,7 +1470,7 @@ fn run(
         if status.transport != Transport::Ended && beat_at.elapsed() >= Duration::from_secs(2) {
             beat_at = Instant::now();
             log::debug!(
-                "beat position={} next={next_present} presented={presented_count} decoded={decoded} dropped={} skipped={} late={} overload={} pending={} queue={} inflight={} idle={} audio_cursor={audio_cursor} pushed={pushed_frames} played={}",
+                "beat position={} next={next_present} presented={presented_count} decoded={decoded} dropped={} skipped={} late={} overload={} pending={} queue={} inflight={} idle={} audio_played={} audio_queued={} audio_records={}",
                 movie.position(),
                 status.dropped,
                 status.skipped,
@@ -1444,36 +1480,10 @@ fn run(
                 converter.queued(),
                 converter.in_flight(),
                 converter.idle_frames(),
-                sink.as_deref().map_or(0, |sink| sink.played()),
+                audio.played(),
+                audio.queued(),
+                audio.totals().records,
             );
-        }
-
-        // A lost device is reopened at most once every two seconds. The media
-        // time does not restart with it: audio resumes at the frame the media
-        // clock had reached, so nothing is skipped and the picture does not
-        // jump.
-        let lost = sink.as_deref().and_then(|sink| sink.lost());
-        if let Some(reason) = lost
-            && Instant::now() >= reopen_at
-        {
-            log::warn!("audio device lost: {reason}");
-            let at = clock.read(sink.as_deref());
-            let (new_sink, new_resampler, channels) = open_sink(&info, selected, volume, muted);
-            audio.reset();
-            audio.channels = channels;
-            resampler = new_resampler;
-            sink = new_sink;
-            if let Some(sink) = &sink {
-                sink.set_playing(status.transport == Transport::Playing);
-            }
-            audio_cursor = info.frame_at(at);
-            anchor_clock(&mut clock, status.transport, at, sink.as_deref());
-            status.device = sink
-                .as_ref()
-                .map(|sink| sink.name().to_string())
-                .unwrap_or_default();
-            reopen_at = Instant::now() + Duration::from_secs(2);
-            announce(&status);
         }
 
         let mut seek_to: Option<f64> = None;
@@ -1482,21 +1492,19 @@ fn run(
                 Ok(Command::Play) => {
                     if status.transport != Transport::Playing {
                         status.transport = Transport::Playing;
+                        transport_generation = transport_generation.wrapping_add(1);
                         // Media time resumes where it stopped. The queued
                         // samples were queued against this same clock, so the
                         // sound continues instead of being queued again.
-                        clock.resume(sink.as_deref());
-                        if let Some(sink) = &sink {
-                            sink.set_playing(true);
-                        }
+                        audio.play(transport_generation);
+                        clock.resume(Some(&audio));
                     }
                 }
                 Ok(Command::Pause) => {
                     status.transport = Transport::Paused;
-                    clock.pause(sink.as_deref());
-                    if let Some(sink) = &sink {
-                        sink.set_playing(false);
-                    }
+                    transport_generation = transport_generation.wrapping_add(1);
+                    audio.pause(transport_generation);
+                    clock.pause(Some(&audio));
                 }
                 Ok(Command::Restart) => {
                     seek_to = Some(0.0);
@@ -1505,9 +1513,6 @@ fn run(
                 Ok(Command::Stop) => {
                     seek_to = Some(0.0);
                     status.transport = Transport::Paused;
-                    if let Some(sink) = &sink {
-                        sink.set_playing(false);
-                    }
                 }
                 Ok(Command::Seek(ratio)) => seek_to = Some(ratio),
                 Ok(Command::Select(track)) => {
@@ -1516,38 +1521,36 @@ fn run(
                         selected = track;
                         status.selected = track;
                         log::debug!("track {previous} -> {track} at frame {}", status.frame);
-                        audio.reset();
-                        // The audio decoder holds the previous track's state,
-                        // so it is rebuilt from the container before the first
-                        // record of the new one is read.
-                        movie.reset_audio();
-                        let device = sink.as_ref().map_or(0, |sink| sink.rate());
-                        resampler = switch_resampler(&info, selected, device);
-                        audio_cursor = status.frame;
-                        if let Some(sink) = &sink {
-                            sink.clear();
-                        }
-                        anchor_clock(
-                            &mut clock,
-                            status.transport,
-                            info.time_of(status.frame),
-                            sink.as_deref(),
+                        // The producer owns the audio decoders, so the new
+                        // track starts from the sample the picture is on. It
+                        // acknowledges the position, and the clock anchors on
+                        // that answer rather than on an assumption.
+                        transport_generation = transport_generation.wrapping_add(1);
+                        let sample = sample_at(&info, selected, info.time_of(status.frame));
+                        let ack = audio.select(
+                            transport_generation,
+                            selected,
+                            sample,
+                            audio_transport(status.transport),
                         );
+                        let at = ack.map_or_else(
+                            || info.time_of(status.frame),
+                            |ack| time_at_sample(&info, selected, ack.sample),
+                        );
+                        if let Some(ack) = ack {
+                            clock.anchor(at, ack.played, audio.rate());
+                        } else {
+                            anchor_clock(&mut clock, status.transport, at, Some(&audio));
+                        }
                     }
                 }
                 Ok(Command::Volume(value)) => {
-                    volume = value;
                     log::debug!("volume {:.2}", value);
-                    if let Some(sink) = &sink {
-                        sink.set_volume(value);
-                    }
+                    audio.volume(value);
                 }
                 Ok(Command::Mute(value)) => {
-                    muted = value;
                     log::debug!("muted {value}");
-                    if let Some(sink) = &sink {
-                        sink.set_muted(value);
-                    }
+                    audio.mute(value);
                 }
                 Ok(Command::Canvas(width, height)) => {
                     let wanted = policy.size(info.width, info.height, Some((width, height)));
@@ -1634,7 +1637,7 @@ fn run(
         // the picture the clock is asking for, so it is dropped and counted.
         // The clock is never moved to meet a slowed picture.
         if status.transport == Transport::Playing {
-            let now = clock.read(sink.as_deref());
+            let now = clock.read(Some(&audio));
             while let Some(index) = newest_due(&pending, now) {
                 let converted = pending.remove(&index).expect("due frame");
                 if index < next_present {
@@ -1705,22 +1708,34 @@ fn run(
                     return;
                 }
             }
-            // The audio records follow the video frames, so the decoder is
-            // rebuilt and reads again from the target frame; nothing is played
-            // from before the seek and nothing after it is skipped.
-            movie.reset_audio();
-            audio.reset();
-            if let Some(resampler) = resampler.as_mut() {
-                resampler.reset();
+            // The producer is positioned at the sample the target frame's
+            // time maps to. It acknowledges the sample it actually resumed at,
+            // which is not the frame index: a record can hold many frames of
+            // samples, so seeking by record would move the sound by up to a
+            // record. The clock anchors on the answer.
+            transport_generation = transport_generation.wrapping_add(1);
+            let sample = sample_at(&info, selected, info.time_of(target));
+            let ack = audio.seek(
+                transport_generation,
+                sample,
+                audio_transport(status.transport),
+            );
+            let at = ack.map_or_else(
+                || info.time_of(target),
+                |ack| time_at_sample(&info, selected, ack.sample),
+            );
+            if let Some(ack) = ack {
+                clock.anchor(at, ack.played, audio.rate());
+                if status.transport != Transport::Playing {
+                    clock.hold(at);
+                }
+            } else {
+                anchor_clock(&mut clock, status.transport, at, Some(&audio));
             }
-            audio_cursor = movie.position();
-            if let Some(sink) = &sink {
-                sink.clear();
+            // A seek out of the end is a position the transport can resume from.
+            if status.transport == Transport::Ended {
+                status.transport = Transport::Paused;
             }
-            // A seek breaks the timeline, so a new one starts at the frame on
-            // screen and any overload is over.
-            status.overload = false;
-            overload_since = None;
             // The target frame is shown here: while paused nothing else
             // decodes, and while playing the frame is due now.
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -1762,21 +1777,10 @@ fn run(
                     return;
                 }
             }
-            anchor_clock(
-                &mut clock,
-                status.transport,
-                info.time_of(status.frame),
-                sink.as_deref(),
-            );
-            if status.transport == Transport::Playing
-                && let Some(sink) = &sink
-            {
-                sink.set_playing(true);
-            }
-            // A seek out of the end is a position the transport can resume from.
-            if status.transport == Transport::Ended {
-                status.transport = Transport::Paused;
-            }
+            // A seek breaks the timeline, so a new one starts at the frame on
+            // screen and any overload is over.
+            status.overload = false;
+            overload_since = None;
             if discarded > 0 {
                 log::debug!("seek discarded {discarded} queued frames");
             }
@@ -1786,112 +1790,71 @@ fn run(
         }
 
         if status.transport != Transport::Playing {
-            // The sound queued when the picture ended still belongs to the
-            // movie, so the device is stopped only once it has played out.
-            if status.transport == Transport::Ended
-                && !tail_stopped
-                && let Some(sink) = &sink
-                && (sink.queued() == 0 || ended_at.is_some_and(|at| at.elapsed() > TAIL_GRACE))
-            {
-                tail_stopped = true;
-                if sink.queued() > 0 {
-                    log::warn!(
-                        "audio tail did not drain: queued={} played={}",
-                        sink.queued(),
-                        sink.played()
-                    );
-                } else {
-                    log::debug!("audio tail drained: played={}", sink.played());
-                }
-                sink.set_playing(false);
-            }
             if published.elapsed() >= PUBLISH_INTERVAL {
                 published = Instant::now();
+                status.device = audio.device();
                 announce(&status);
             }
             std::thread::sleep(Duration::from_millis(20));
             continue;
         }
 
-        // The movie is over when its timeline is, not when the decoder has
-        // produced its last frame. Decoding runs ahead of the clock, so ending
-        // on the frame count alone would cut the sound off before its end, and
-        // under overload the picture never reaches its last frame at all.
+        // The movie's picture is over when its own timeline is, not when the
+        // decoder has produced its last frame. Decoding runs ahead of the
+        // clock, so ending on the frame count alone would cut the sound off
+        // before its end, and under overload the picture never reaches its last
+        // frame at all. The sound has its own timeline: a track longer than the
+        // picture keeps the transport open until its queue drains, and a track
+        // shorter than the picture does not hold the end back. The wait is
+        // bounded, and a tail that does not finish is reported, never trimmed.
         let finished = movie.position() >= info.frame_count || status.overload;
-        if finished
-            && clock.read(sink.as_deref()) >= info.duration()
+        let timeline_done = finished
+            && clock.read(Some(&audio)) >= info.duration()
             && pending.is_empty()
-            && converter.in_flight() == 0
-        {
-            ledger.left = pending.len() as u64;
-            status.transport = Transport::Ended;
-            ended_at = Some(Instant::now());
-            log::debug!(
-                "end: position={} overload={}",
-                movie.position(),
-                status.overload
-            );
-            log_reconcile(
-                &ledger,
-                recovery_skipped,
-                &info,
-                AudioCounts {
-                    records: audio_records,
-                    samples: audio_samples,
-                    pushed: pushed_frames,
-                    tail: audio.pending.len(),
-                    underruns: clock.underruns(),
-                    stall,
-                },
-                sink.as_deref(),
-                &status,
-            );
-            announce(&status);
-            std::thread::sleep(Duration::from_millis(5));
-            continue;
-        }
-
-        // The device is the clock, so it must never run dry: queue the sound of
-        // upcoming frames until the queue holds the lead, whatever the picture
-        // is doing. Without this the clock stops with the queue and the picture
-        // waits for a time that cannot arrive.
-        if let Some(sink) = sink.as_deref() {
-            let audio_started = Instant::now();
-            let lead = Duration::from_millis(AUDIO_LEAD_MS);
-            let rate = f64::from(sink.rate()).max(1.0);
-            let mut guard = 0u32;
-            while audio_cursor < info.frame_count && guard < 64 {
-                let queued = Duration::from_secs_f64(sink.queued() as f64 / rate);
-                if queued >= lead
-                    || !audio.pending.is_empty()
-                        && !drain_audio(sink, &mut audio, &mut pushed_frames)
-                {
-                    break;
-                }
-                if info.tracks.is_empty() {
-                    break;
-                }
-                if let Ok(samples) = movie.decode_audio(selected, audio_cursor, &mut audio.frame)
-                    && samples > 0
-                {
-                    audio_records = audio_records.saturating_add(1);
-                    audio_samples = audio_samples.saturating_add(samples as u64);
-                    match resampler.as_mut() {
-                        Some(resampler) => resampler.process(&audio.frame.data, &mut audio.pending),
-                        None => audio.pending.extend_from_slice(&audio.frame.data),
-                    }
-                    drain_audio(sink, &mut audio, &mut pushed_frames);
-                }
-                audio_cursor += 1;
-                guard += 1;
+            && converter.in_flight() == 0;
+        if timeline_done {
+            if timeline_done_at.is_none() {
+                timeline_done_at = Some(Instant::now());
             }
-            audio_total += audio_started.elapsed();
+            let audio_done = !audio.available() || audio.ended();
+            let grace_over = timeline_done_at.is_some_and(|at| at.elapsed() > TAIL_GRACE);
+            if audio_done || grace_over {
+                if !audio_done && !tail_warned {
+                    tail_warned = true;
+                    log::warn!(
+                        "audio tail did not finish within {:?}: played={} queued={}",
+                        TAIL_GRACE,
+                        audio.played(),
+                        audio.queued()
+                    );
+                }
+                ledger.left = pending.len() as u64;
+                status.transport = Transport::Ended;
+                log::debug!(
+                    "end: position={} overload={} audio_ended={}",
+                    movie.position(),
+                    status.overload,
+                    audio.ended()
+                );
+                log_reconcile(
+                    &ledger,
+                    recovery_skipped,
+                    &info,
+                    audio.totals(),
+                    clock.underruns(),
+                    stall,
+                    &status,
+                );
+                announce(&status);
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
         }
 
         // With no frames left there is nothing to decode, so the loop only
-        // keeps the sound and the clock going until the timeline is over. An
-        // overload is different: the decoder may still be restartable at a
-        // keyframe, so it falls through to the recovery check.
+        // keeps the clock going until the timeline is over. An overload is
+        // different: the decoder may still be restartable at a keyframe, so it
+        // falls through to the recovery check.
         if movie.position() >= info.frame_count {
             std::thread::sleep(Duration::from_millis(5));
             continue;
@@ -1917,7 +1880,7 @@ fn run(
 
         let index = movie.position();
         let due = info.time_of(index);
-        let now = clock.read(sink.as_deref());
+        let now = clock.read(Some(&audio));
         cycle_total += cycle_start.elapsed();
         cycle_start = Instant::now();
 
@@ -2006,8 +1969,8 @@ fn run(
                     movie.position(),
                     due.as_secs_f64(),
                     now.as_secs_f64(),
-                    sink.as_deref().map_or(0, |sink| sink.played()),
-                    sink.as_deref().map_or(0, |sink| sink.queued()),
+                    audio.played(),
+                    audio.queued(),
                     pending.keys().copied().collect::<Vec<_>>(),
                 );
             }
@@ -2030,7 +1993,7 @@ fn run(
                     &converter,
                     due,
                     now,
-                    sink.as_deref(),
+                    Some(&audio),
                     held.is_some(),
                 );
                 starved_at = Some(Instant::now());
@@ -2063,7 +2026,7 @@ fn run(
         // back the frame after it, so it returns to the pool unconverted. The
         // decode itself cannot be skipped: the frames after it depend on it,
         // which is what makes conversion the cheapest place to drop it.
-        let shown_at = clock.read(sink.as_deref());
+        let shown_at = clock.read(Some(&audio));
         if info.time_of(index) + LATE_TOLERANCE < shown_at {
             ledger.late += 1;
             status.skipped += 1;
@@ -2096,13 +2059,12 @@ fn run(
         if converted_count >= 150 {
             let count = f64::from(converted_count);
             log::debug!(
-                "stage decode_ms={:.2} convert_ms={:.2} present_ms={:.2} drain_ms={:.2} acquire_ms={:.2} audio_ms={:.2} cycle_ms={:.2} wait_ms={:.2} over {converted_count} frames decoded={decoded} dropped={} skipped={} late={} overload={} queue={} inflight={} high_water={high_water} pool={}",
+                "stage decode_ms={:.2} convert_ms={:.2} present_ms={:.2} drain_ms={:.2} acquire_ms={:.2} cycle_ms={:.2} wait_ms={:.2} over {converted_count} frames decoded={decoded} dropped={} skipped={} late={} overload={} queue={} inflight={} high_water={high_water} pool={}",
                 decode_total.as_secs_f64() * 1000.0 / count,
                 convert_total.as_secs_f64() * 1000.0 / count,
                 present_total.as_secs_f64() * 1000.0 / count,
                 drain_total.as_secs_f64() * 1000.0 / count,
                 acquire_total.as_secs_f64() * 1000.0 / count,
-                audio_total.as_secs_f64() * 1000.0 / count,
                 cycle_total.as_secs_f64() * 1000.0 / count,
                 wait_total.as_secs_f64() * 1000.0 / count,
                 status.dropped,
@@ -2115,7 +2077,6 @@ fn run(
             );
             decode_total = Duration::ZERO;
             convert_total = Duration::ZERO;
-            audio_total = Duration::ZERO;
             cycle_total = Duration::ZERO;
             wait_total = Duration::ZERO;
             present_total = Duration::ZERO;
@@ -2126,21 +2087,21 @@ fn run(
             decoded = 0;
             high_water = 0;
         }
-        if index % 150 == 0
-            && let Some(sink) = sink.as_deref()
-        {
+        if index % 150 == 0 && audio.available() {
+            let totals = audio.totals();
             log::debug!(
                 "audio pushed={} played={} queued={} track={} device={} seconds={:.2}",
-                pushed_frames,
-                sink.played(),
-                sink.queued(),
+                totals.pushed,
+                totals.played,
+                totals.queued,
                 info.tracks.get(selected).map_or(0, |track| track.rate),
-                sink.rate(),
+                totals.device_rate,
                 due.as_secs_f64()
             );
         }
         if published.elapsed() >= PUBLISH_INTERVAL {
             published = Instant::now();
+            status.device = audio.device();
             announce(&status);
         }
     }
@@ -2237,6 +2198,7 @@ mod tests {
     struct FakeSink {
         played: AtomicU64,
         queued: AtomicUsize,
+        ended: AtomicBool,
     }
 
     impl FakeSink {
@@ -2244,6 +2206,7 @@ mod tests {
             Self {
                 played: AtomicU64::new(0),
                 queued: AtomicUsize::new(queued),
+                ended: AtomicBool::new(false),
             }
         }
 
@@ -2261,57 +2224,28 @@ mod tests {
         fn fill(&self, frames: usize) {
             self.queued.fetch_add(frames, Ordering::Relaxed);
         }
+
+        /// Empties the queue, as a device would when it stops.
+        fn clear(&self) {
+            self.queued.store(0, Ordering::Relaxed);
+        }
     }
 
-    impl Sink for FakeSink {
+    impl AudioClock for FakeSink {
         fn rate(&self) -> u32 {
             48_000
-        }
-
-        fn channels(&self) -> u16 {
-            2
-        }
-
-        fn name(&self) -> &str {
-            "fake"
-        }
-
-        fn id(&self) -> &str {
-            "fake"
-        }
-
-        fn push(&self, _frames: &[f32]) -> usize {
-            0
         }
 
         fn queued(&self) -> usize {
             self.queued.load(Ordering::Relaxed)
         }
 
-        fn capacity(&self) -> usize {
-            24_000
-        }
-
         fn played(&self) -> u64 {
             self.played.load(Ordering::Relaxed)
         }
 
-        fn reset_played(&self) {
-            self.played.store(0, Ordering::Relaxed);
-        }
-
-        fn set_playing(&self, _playing: bool) {}
-
-        fn set_volume(&self, _volume: f32) {}
-
-        fn set_muted(&self, _muted: bool) {}
-
-        fn clear(&self) {
-            self.queued.store(0, Ordering::Relaxed);
-        }
-
-        fn lost(&self) -> Option<String> {
-            None
+        fn ended(&self) -> bool {
+            self.ended.load(Ordering::Relaxed)
         }
     }
 
@@ -2323,7 +2257,7 @@ mod tests {
     fn media_time_follows_the_device_not_the_wall() {
         let sink = FakeSink::new(96_000);
         let mut clock = Clock::new();
-        clock.anchor(secs(1.0), Some(&sink));
+        clock.anchor(secs(1.0), 0, sink.rate());
         // One second of samples the device has consumed.
         sink.play(48_000);
         assert_eq!(clock.read(Some(&sink)), secs(2.0));
@@ -2335,7 +2269,7 @@ mod tests {
     fn a_pause_holds_the_time_and_resume_does_not_count_the_queue_twice() {
         let sink = FakeSink::new(24_000);
         let mut clock = Clock::new();
-        clock.anchor(Duration::ZERO, Some(&sink));
+        clock.anchor(Duration::ZERO, 0, sink.rate());
         // A tenth of a second played, a lead still queued.
         sink.play(4_800);
         let at_pause = clock.read(Some(&sink));
@@ -2356,7 +2290,7 @@ mod tests {
     fn an_underrun_moves_the_clock_to_real_time_and_never_backwards() {
         let sink = FakeSink::new(24_000);
         let mut clock = Clock::new();
-        clock.anchor(Duration::ZERO, Some(&sink));
+        clock.anchor(Duration::ZERO, 0, sink.rate());
         sink.play(4_800);
         let before = clock.read(Some(&sink));
         assert_eq!(before, secs(0.1));
@@ -2375,7 +2309,7 @@ mod tests {
     #[test]
     fn a_silent_movie_runs_on_real_time() {
         let mut clock = Clock::new();
-        clock.anchor(secs(3.0), None);
+        clock.anchor(secs(3.0), 0, 0);
         let read = clock.read(None);
         assert!(read >= secs(3.0));
         assert!(read < secs(3.5));
