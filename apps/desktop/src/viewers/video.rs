@@ -1319,6 +1319,51 @@ fn log_reconcile(
     );
 }
 
+/// Accounts for what the pool still holds and logs the run, for the exits that
+/// are not the end of the timeline: the window closing, and a decode or a seek
+/// that failed.
+///
+/// Queued jobs and finished results the window will never see are purged and
+/// counted. Frames a worker is still converting cannot be taken back, so they
+/// are counted as held and the ledger still adds up; the process ends the
+/// thread right after, so they live no longer than one conversion.
+#[allow(clippy::too_many_arguments)]
+fn log_abort(
+    ledger: &mut Ledger,
+    pending: &BTreeMap<u32, Converted>,
+    converter: &Converter,
+    recovery_skipped: u64,
+    seek_skipped: u64,
+    user_seeks: u64,
+    position: u32,
+    stalls_injected: u64,
+    info: &Info,
+    audio: AudioTotals,
+    clock_fallbacks: u64,
+    stall: Option<Duration>,
+    status: &Status,
+) {
+    ledger.purged += converter.purge() as u64;
+    while let Some(converted) = converter.try_next() {
+        converter.recycle(converted.frame);
+        ledger.purged += 1;
+    }
+    ledger.left = (pending.len() as u64).saturating_add(converter.in_flight() as u64);
+    log_reconcile(
+        ledger,
+        recovery_skipped,
+        seek_skipped,
+        user_seeks,
+        position,
+        stalls_injected,
+        info,
+        audio,
+        clock_fallbacks,
+        stall,
+        status,
+    );
+}
+
 /// The newest converted frame whose presentation time has come.
 ///
 /// Showing anything older would hold back the frame the clock is asking for, so
@@ -1560,6 +1605,21 @@ fn run(
     loop {
         if cancel.load(Ordering::Relaxed) {
             log::debug!("worker stopped: cancelled");
+            log_abort(
+                &mut ledger,
+                &pending,
+                &converter,
+                recovery_skipped,
+                seek_skipped,
+                user_seeks,
+                movie.position(),
+                stalls_injected,
+                &info,
+                audio.totals(),
+                clock.underruns(),
+                stall,
+                &status,
+            );
             return;
         }
         if status.transport != Transport::Ended && beat_at.elapsed() >= Duration::from_secs(2) {
@@ -1691,6 +1751,21 @@ fn run(
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     log::debug!("worker stopped: commands closed");
+                    log_abort(
+                        &mut ledger,
+                        &pending,
+                        &converter,
+                        recovery_skipped,
+                        seek_skipped,
+                        user_seeks,
+                        movie.position(),
+                        stalls_injected,
+                        &info,
+                        audio.totals(),
+                        clock.underruns(),
+                        stall,
+                        &status,
+                    );
                     return;
                 }
             }
@@ -1801,6 +1876,21 @@ fn run(
                     status.errors += 1;
                     announce(&status);
                     let _ = messages.try_send(Message::Failed(reason.to_string()));
+                    log_abort(
+                        &mut ledger,
+                        &pending,
+                        &converter,
+                        recovery_skipped,
+                        seek_skipped,
+                        user_seeks,
+                        movie.position(),
+                        stalls_injected,
+                        &info,
+                        audio.totals(),
+                        clock.underruns(),
+                        stall,
+                        &status,
+                    );
                     return;
                 }
             }
@@ -1857,6 +1947,21 @@ fn run(
                 let _ = messages.try_send(Message::Failed(
                     "no frame became free after a seek".to_string(),
                 ));
+                log_abort(
+                    &mut ledger,
+                    &pending,
+                    &converter,
+                    recovery_skipped,
+                    seek_skipped,
+                    user_seeks,
+                    movie.position(),
+                    stalls_injected,
+                    &info,
+                    audio.totals(),
+                    clock.underruns(),
+                    stall,
+                    &status,
+                );
                 return;
             };
             match movie.decode_next(&mut frame) {
@@ -1874,6 +1979,21 @@ fn run(
                     status.errors += 1;
                     announce(&status);
                     let _ = messages.try_send(Message::Failed(reason.to_string()));
+                    log_abort(
+                        &mut ledger,
+                        &pending,
+                        &converter,
+                        recovery_skipped,
+                        seek_skipped,
+                        user_seeks,
+                        movie.position(),
+                        stalls_injected,
+                        &info,
+                        audio.totals(),
+                        clock.underruns(),
+                        stall,
+                        &status,
+                    );
                     return;
                 }
             }
@@ -2120,6 +2240,21 @@ fn run(
                 status.errors += 1;
                 announce(&status);
                 let _ = messages.try_send(Message::Failed(reason.to_string()));
+                log_abort(
+                    &mut ledger,
+                    &pending,
+                    &converter,
+                    recovery_skipped,
+                    seek_skipped,
+                    user_seeks,
+                    movie.position(),
+                    stalls_injected,
+                    &info,
+                    audio.totals(),
+                    clock.underruns(),
+                    stall,
+                    &status,
+                );
                 return;
             }
         };
