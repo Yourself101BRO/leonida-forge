@@ -69,6 +69,19 @@ const PRESENT_SLACK: Duration = Duration::from_millis(2);
 /// before the device is stopped anyway.
 const TAIL_GRACE: Duration = Duration::from_secs(2);
 
+/// A decode stall the acceptance runs can inject, in milliseconds.
+///
+/// The audio lead has to survive a decoder that blocks, so the seam is the only
+/// way to measure it: set `LFORGE_BK2_STALL_MS` and every decode is preceded by
+/// that much sleep. Unset, which is the default, costs one variable lookup.
+fn injected_stall() -> Option<Duration> {
+    std::env::var("LFORGE_BK2_STALL_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|millis| *millis > 0)
+        .map(Duration::from_millis)
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Transport {
     Playing,
@@ -855,6 +868,8 @@ struct Clock {
     starved: Option<(Duration, Instant)>,
     /// Media time held while paused.
     frozen: Option<Duration>,
+    /// How often the device ran dry since the movie was opened.
+    underruns: u64,
 }
 
 impl Clock {
@@ -865,7 +880,12 @@ impl Clock {
             wall_base: Instant::now(),
             starved: None,
             frozen: None,
+            underruns: 0,
         }
+    }
+
+    fn underruns(&self) -> u64 {
+        self.underruns
     }
 
     /// Fixes the media time at the anchor and takes the device's position.
@@ -927,6 +947,7 @@ impl Clock {
                         .device_value(sink)
                         .max(self.origin + self.wall_base.elapsed());
                     self.starved = Some((at, Instant::now()));
+                    self.underruns += 1;
                     at
                 }
             };
@@ -1119,6 +1140,10 @@ struct AudioCounts {
     pushed: u64,
     /// Samples held back because the device queue was full.
     tail: usize,
+    /// Times the device ran dry, so media time had to fall back to real time.
+    underruns: u64,
+    /// A decode stall an acceptance run asked for, if any.
+    stall: Option<Duration>,
 }
 
 /// Reports where every frame and every audio sample of a finished movie went.
@@ -1142,6 +1167,8 @@ fn log_reconcile(
         samples,
         pushed,
         tail,
+        underruns,
+        stall,
     } = audio;
     log::debug!(
         "reconcile frames={} decoded={} recovery_skipped={} shown={} late_dropped={} stale={} overtaken={} purged={} returned={} left={} repaints={} unsent={} accounted={} consistent={}",
@@ -1164,7 +1191,8 @@ fn log_reconcile(
     let played = sink.map_or(0, |sink| sink.played());
     let queued = sink.map_or(0, |sink| sink.queued());
     log::debug!(
-        "reconcile audio records={records} decoded_samples={samples} pushed={pushed} played={played} queued={queued} tail_pending={tail} device_rate={rate} track_rate={}",
+        "reconcile audio records={records} decoded_samples={samples} pushed={pushed} played={played} queued={queued} tail_pending={tail} underruns={underruns} stall_ms={} device_rate={rate} track_rate={}",
+        stall.map_or(0, |stall| stall.as_millis()),
         info.tracks.first().map_or(0, |track| track.rate)
     );
 }
@@ -1329,6 +1357,8 @@ fn run(
     // The opening picture is decoded without starting playback, so the window
     // shows the movie and stays silent until the transport is started.
     let mut ledger = Ledger::default();
+    // Only ever set by an acceptance run; see `injected_stall`.
+    let stall = injected_stall();
     let mut held: Option<VideoFrame>;
     let mut next_present: u32;
     let mut scratch = VideoFrame::default();
@@ -1810,6 +1840,8 @@ fn run(
                     samples: audio_samples,
                     pushed: pushed_frames,
                     tail: audio.pending.len(),
+                    underruns: clock.underruns(),
+                    stall,
                 },
                 sink.as_deref(),
                 &status,
@@ -2009,6 +2041,9 @@ fn run(
         starved_at = None;
         acquire_total += acquire_start.elapsed();
         let mut frame = frame;
+        if let Some(stall) = stall {
+            std::thread::sleep(stall);
+        }
         let started = Instant::now();
         let index = match movie.decode_next(&mut frame) {
             Ok(index) => index,
