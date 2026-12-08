@@ -1335,8 +1335,10 @@ fn run(
                 Ok(Command::Seek(ratio)) => seek_to = Some(ratio),
                 Ok(Command::Select(track)) => {
                     if track < info.tracks.len() {
+                        let previous = status.selected;
                         selected = track;
                         status.selected = track;
+                        log::debug!("track {previous} -> {track} at frame {}", status.frame);
                         audio.reset();
                         // The audio decoder holds the previous track's state,
                         // so it is rebuilt from the container before the first
@@ -1358,12 +1360,14 @@ fn run(
                 }
                 Ok(Command::Volume(value)) => {
                     volume = value;
+                    log::debug!("volume {:.2}", value);
                     if let Some(sink) = &sink {
                         sink.set_volume(value);
                     }
                 }
                 Ok(Command::Mute(value)) => {
                     muted = value;
+                    log::debug!("muted {value}");
                     if let Some(sink) = &sink {
                         sink.set_muted(value);
                     }
