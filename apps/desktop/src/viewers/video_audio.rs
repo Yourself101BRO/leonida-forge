@@ -428,8 +428,15 @@ impl Pump {
         self.pending.clear();
         self.started = false;
         self.underruns_at_end = None;
-        let lost_queued = self.sink.queued() as u64;
-        self.lost_samples = self.lost_samples.saturating_add(lost_queued);
+        // Every accepted frame that has neither played nor been discarded is
+        // lost with the device. Counting it from the totals leaves nothing
+        // unaccounted even when the callback is between its two reads.
+        let lost_now = self
+            .pushed
+            .saturating_sub(played)
+            .saturating_sub(self.discarded)
+            .saturating_sub(self.lost_samples);
+        self.lost_samples = self.lost_samples.saturating_add(lost_now);
         // Resume at the media position the device actually consumed, so heard
         // sound is neither repeated nor skipped. The position follows the last
         // seek and the rate conversion, not a count since the movie opened.

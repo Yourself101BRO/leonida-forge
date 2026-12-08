@@ -166,6 +166,48 @@ impl Ledger {
     }
 }
 
+/// Where the movie's frames went over the whole timeline, not just the decoded
+/// ones.
+///
+/// `decoded` and `recovery_skipped` are the two ways the decoder accounts for
+/// a frame before the position it reached. `not_decoded` is the rest of the
+/// timeline the transport never attempted, which under overload is the part
+/// after the picture gave up. `unexplained` must be zero: it is a frame between
+/// zero and the final position that neither counter covers. A deliberate seek
+/// adds frames it passed, and a backward seek decodes frames twice, so the
+/// exact identity is only claimed for uninterrupted playback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FrameSpan {
+    covered: u64,
+    not_decoded: u64,
+    unexplained: u64,
+    exact: bool,
+}
+
+fn frame_span(
+    frame_count: u32,
+    decoded: u64,
+    recovery_skipped: u64,
+    seek_skipped: u64,
+    user_seeks: u64,
+    final_position: u32,
+) -> FrameSpan {
+    let total = u64::from(frame_count);
+    let position = u64::from(final_position);
+    let covered = decoded
+        .saturating_add(recovery_skipped)
+        .saturating_add(seek_skipped);
+    let not_decoded = total.saturating_sub(position);
+    let unexplained = position.saturating_sub(covered);
+    let exact = user_seeks == 0 && unexplained == 0 && covered.saturating_add(not_decoded) == total;
+    FrameSpan {
+        covered,
+        not_decoded,
+        unexplained,
+        exact,
+    }
+}
+
 struct FrameEvent {
     image: Arc<gpui::RenderImage>,
     index: u32,
@@ -1194,17 +1236,35 @@ fn anchor_clock(
 fn log_reconcile(
     ledger: &Ledger,
     recovery_skipped: u64,
+    seek_skipped: u64,
+    user_seeks: u64,
+    final_position: u32,
+    stalls_injected: u64,
     info: &Info,
     audio: AudioTotals,
     clock_fallbacks: u64,
     stall: Option<Duration>,
     status: &Status,
 ) {
-    log::debug!(
-        "reconcile frames={} decoded={} recovery_skipped={} shown={} late_dropped={} stale={} overtaken={} purged={} returned={} left={} repaints={} unsent={} accounted={} consistent={}",
+    let span = frame_span(
         info.frame_count,
         ledger.decoded,
         recovery_skipped,
+        seek_skipped,
+        user_seeks,
+        final_position,
+    );
+    log::debug!(
+        "reconcile frames={} decoded={} recovery_skipped={} seek_skipped={} user_seeks={} covered={} not_decoded={} unexplained={} span_exact={} shown={} late_dropped={} stale={} overtaken={} purged={} returned={} left={} repaints={} unsent={} decoded_accounted={} decoded_consistent={} stalls_injected={stalls_injected} stall_ms={}",
+        info.frame_count,
+        ledger.decoded,
+        recovery_skipped,
+        seek_skipped,
+        user_seeks,
+        span.covered,
+        span.not_decoded,
+        span.unexplained,
+        span.exact,
         ledger.shown,
         ledger.late,
         ledger.stale,
@@ -1215,16 +1275,31 @@ fn log_reconcile(
         ledger.repaints,
         status.unsent,
         ledger.total(),
-        ledger.consistent()
+        ledger.consistent(),
+        stall.map_or(0, |stall| stall.as_millis())
     );
+    let source_seconds = if audio.source_rate > 0 {
+        audio.decoded as f64 / f64::from(audio.source_rate)
+    } else {
+        0.0
+    };
     let device_seconds = if audio.device_rate > 0 {
         audio.played as f64 / f64::from(audio.device_rate)
     } else {
         0.0
     };
     let declared_seconds = audio.declared as f64 / f64::from(audio.source_rate.max(1));
+    let underruns_before_end = audio.underruns.saturating_sub(audio.end_underruns);
+    // Every device frame the queue accepted either played, was discarded by an
+    // intentional command, or was lost with a device. A difference is frames in
+    // flight when a device was replaced; it is reported, never called played.
+    let unaccounted = audio
+        .pushed
+        .saturating_sub(audio.played)
+        .saturating_sub(audio.discarded)
+        .saturating_sub(audio.lost);
     log::debug!(
-        "reconcile audio records={} decoded_samples={} pushed={} played={} queued={} discarded={} lost={} repositions={} device_underruns={} end_underruns={} clock_fallbacks={clock_fallbacks} reopens={} errors={} declared_samples={} source_rate={} device_rate={} played_s={device_seconds:.3} declared_s={declared_seconds:.3} stall_ms={}",
+        "reconcile audio records={} decoded_src_frames={} pushed_dev_frames={} played_dev_frames={} queued_dev_frames={} discarded_dev_frames={} lost_dev_frames={} unaccounted_dev_frames={unaccounted} audio_exact={} repositions={} device_underruns={} underruns_before_end={underruns_before_end} end_underruns={} clock_fallbacks={clock_fallbacks} reopens={} errors={} declared_src_frames={} source_rate={} device_rate={} src_s={source_seconds:.3} dev_s={device_seconds:.3} declared_s={declared_seconds:.3}",
         audio.records,
         audio.decoded,
         audio.pushed,
@@ -1232,6 +1307,7 @@ fn log_reconcile(
         audio.queued,
         audio.discarded,
         audio.lost,
+        unaccounted == 0,
         audio.repositions,
         audio.underruns,
         audio.end_underruns,
@@ -1239,8 +1315,7 @@ fn log_reconcile(
         audio.errors,
         audio.declared,
         audio.source_rate,
-        audio.device_rate,
-        stall.map_or(0, |stall| stall.as_millis())
+        audio.device_rate
     );
 }
 
@@ -1433,6 +1508,9 @@ fn run(
     clock.anchor_live(paused_at, Some(&audio));
     clock.hold(paused_at);
     let mut recovery_skipped = 0u64;
+    let mut seek_skipped = 0u64;
+    let mut user_seeks = 0u64;
+    let mut stalls_injected = 0u64;
     // Every transport command carries its own generation, so an answer the
     // producer sends for an older one is recognised and ignored.
     let mut transport_generation = 0u64;
@@ -1686,6 +1764,7 @@ fn run(
         if let Some(ratio) = seek_to {
             let target = ((ratio * f64::from(info.frame_count)).round() as u32)
                 .min(info.frame_count.saturating_sub(1));
+            let from_seek = movie.position();
             generation = generation.wrapping_add(1);
             ledger.purged += converter.purge() as u64;
             let discarded = pending.len();
@@ -1708,6 +1787,10 @@ fn run(
                     let _ = messages.try_send(Message::Failed(reason.to_string()));
                     return;
                 }
+            }
+            user_seeks = user_seeks.saturating_add(1);
+            if target > from_seek {
+                seek_skipped = seek_skipped.saturating_add(u64::from(target - from_seek));
             }
             // The producer is positioned at the sample the target frame's
             // time maps to. It acknowledges the sample it actually resumed at,
@@ -1840,6 +1923,10 @@ fn run(
                 log_reconcile(
                     &ledger,
                     recovery_skipped,
+                    seek_skipped,
+                    user_seeks,
+                    movie.position(),
+                    stalls_injected,
                     &info,
                     audio.totals(),
                     clock.underruns(),
@@ -2006,6 +2093,7 @@ fn run(
         acquire_total += acquire_start.elapsed();
         let mut frame = frame;
         if let Some(stall) = stall {
+            stalls_injected = stalls_injected.saturating_add(1);
             std::thread::sleep(stall);
         }
         let started = Instant::now();
@@ -2314,6 +2402,34 @@ mod tests {
         let read = clock.read(None);
         assert!(read >= secs(3.0));
         assert!(read < secs(3.5));
+    }
+
+    #[test]
+    fn an_overloaded_span_accounts_for_every_frame() {
+        // 450 frames, 5 decoded, 316 passed by recovery restarts, ended at 321.
+        let span = frame_span(450, 5, 316, 0, 0, 321);
+        assert_eq!(span.covered, 321);
+        assert_eq!(span.not_decoded, 129);
+        assert_eq!(span.unexplained, 0);
+        assert!(span.exact);
+    }
+
+    #[test]
+    fn a_span_with_a_gap_between_decoded_and_position_is_not_exact() {
+        let span = frame_span(450, 5, 308, 0, 0, 321);
+        assert_eq!(span.covered, 313);
+        assert_eq!(span.not_decoded, 129);
+        assert_eq!(span.unexplained, 8);
+        assert!(!span.exact);
+    }
+
+    #[test]
+    fn a_seek_is_reported_without_claiming_an_exact_span() {
+        let span = frame_span(900, 33, 613, 355, 1, 756);
+        assert_eq!(span.covered, 1001);
+        assert_eq!(span.not_decoded, 144);
+        assert_eq!(span.unexplained, 0);
+        assert!(!span.exact);
     }
 
     #[test]
