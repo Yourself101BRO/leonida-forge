@@ -56,6 +56,11 @@ if [ -d "$source/.git" ]; then
     verified="git HEAD $head"
     dirty=$(git -C "$source" status --porcelain | wc -l)
     if [ "$dirty" -ne 0 ]; then
+        # A checkout with core.autocrlf=true on a Unix git, or the reverse,
+        # reports every text file as changed. Accept either rule as clean.
+        dirty=$(git -C "$source" -c core.autocrlf=true status --porcelain | wc -l)
+    fi
+    if [ "$dirty" -ne 0 ]; then
         echo "the source tree has $dirty uncommitted changes" >&2
         exit 1
     fi
@@ -69,23 +74,36 @@ staging=$(mktemp -d)
 trap 'rm -rf "$staging"' EXIT
 name="librempeg-$pinned"
 mkdir -p "$staging/$name"
-# Copy the tree without its build products or VCS metadata.
-( cd "$source" && tar --exclude='./.git' --exclude='./ffbuild/config.*' \
-    --exclude='*.dll' --exclude='*.lib' --exclude='*.a' --exclude='*.o' \
-    -cf - . ) | ( cd "$staging/$name" && tar -xf - )
+if [ -d "$source/.git" ]; then
+    # Archive the committed blobs. A working tree's line endings and any
+    # untracked build products would change the bundle, and the pinned commit
+    # already names exactly what ships. The archive is forced to LF so a
+    # Windows checkout and a Linux checkout produce the same bytes.
+    git -C "$source" -c core.autocrlf=false -c core.eol=lf archive --format=tar HEAD \
+        | ( cd "$staging/$name" && tar -xf - )
+else
+    # Copy the tree without its build products or VCS metadata.
+    ( cd "$source" && tar --exclude='./.git' --exclude='./ffbuild/config.*' \
+        --exclude='*.dll' --exclude='*.lib' --exclude='*.a' --exclude='*.o' \
+        -cf - . ) | ( cd "$staging/$name" && tar -xf - )
+fi
 
-cp "$script" "$staging/$name/BUILD-SCRIPT-build-bink2-win64.ps1"
+# The build script is stored with one line ending, so a Windows checkout and a
+# Linux checkout of the same commit produce the same archive.
+build_script="$staging/$name/BUILD-SCRIPT-build-bink2-win64.ps1"
+sed 's/\r$//' "$script" >"$build_script"
+build_digest=$(sha256sum "$build_script" | cut -d' ' -f1)
 {
     echo "source commit: $pinned"
     echo "source verification: $verified"
     echo "build script: scripts/build-bink2-win64.ps1"
-    echo "  sha256: $(sha256sum "$script" | cut -d' ' -f1)"
+    echo "  sha256: $build_digest"
     echo
     echo "configure arguments:"
-    sed -n '/^\$configure = @(/,/^-join/p' "$script"
+    sed -n '/^\$configure = @(/,/^-join/p' "$build_script"
     echo
     echo "config.mak corrections applied before make:"
-    grep -E "^sed -i 's/\^" "$script"
+    grep -E "^sed -i 's/\^" "$build_script"
     echo
     echo "The staged tree contains no build products. Configure and build it with"
     echo "scripts/build-bink2-win64.ps1 -Source <this directory> -BashPath <bash>."

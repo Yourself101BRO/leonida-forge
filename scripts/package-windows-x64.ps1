@@ -187,8 +187,23 @@ $components = $componentIds |
     ForEach-Object { $byId[$_] } |
     Where-Object { $_.source }
 $notices = Get-ThirdPartyNotices $components
+# The release workflow bundles the exact decoder source next to the binary. A
+# development package may not have one; an official package must.
+$sourceBundle = Get-ChildItem -LiteralPath $OutputDir -Filter 'librempeg-*-source.tar.gz' -ErrorAction SilentlyContinue |
+    Sort-Object Name |
+    Select-Object -First 1
+$sourceHash = $null
+if ($sourceBundle) {
+    $sourceHash = (Get-FileHash -LiteralPath $sourceBundle.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+    Copy-Item -LiteralPath $sourceBundle.FullName -Destination $stage
+}
 if ($decoderDlls.Count -gt 0) {
     $versions = ($decoderDlls | ForEach-Object { $_.Name }) -join ', '
+    $sourceSentence = if ($sourceBundle) {
+        "The complete corresponding source of the libraries ships in this package as $($sourceBundle.Name), SHA-256 $sourceHash."
+    } else {
+        "The complete corresponding source of the libraries is the commit above, whose files are unmodified."
+    }
     $notices += @"
 
 ## Bink video and audio decoder
@@ -203,11 +218,10 @@ LICENSE.md in this package. Librempeg's configure banner reports version 2.1 of
 the Lesser General Public License for this configuration; the per-file terms are
 the ones that govern, and they are recorded here deliberately.
 
-The complete corresponding source of the libraries is the commit above, whose
-files are unmodified. scripts/build-bink2-win64.ps1 in the project repository
-records the exact configuration, the two build-graph corrections this revision
-needs, and the flags used, so the libraries can be rebuilt from that source.
-There is no offer of support or warranty beyond the licence.
+$sourceSentence scripts/build-bink2-win64.ps1 in the project repository records
+the exact configuration, the two build-graph corrections this revision needs,
+and the flags used, so the libraries can be rebuilt from that source. There is
+no offer of support or warranty beyond the licence.
 "@
 }
 [IO.File]::WriteAllText(

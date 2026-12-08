@@ -77,7 +77,6 @@ jobs:
           key: bink2-${{ hashFiles('scripts/build-bink2-win64.ps1') }}-347a3c467ecb806f2e15b60599fb19229ccec69f
 
       - name: Fetch the pinned source
-        if: steps.decoder-cache.outputs.cache-hit != 'true'
         run: |
           git clone --filter=blob:none https://github.com/librempeg/librempeg.git third-party/bink2-src
           git -C third-party/bink2-src checkout --detach 347a3c467ecb806f2e15b60599fb19229ccec69f
@@ -105,6 +104,21 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Bundle the corresponding source
+        shell: bash
+        run: |
+          mkdir -p dist
+          scripts/bundle-bink2-source.sh \
+            --source third-party/bink2-src \
+            --out dist/librempeg-347a3c467ecb806f2e15b60599fb19229ccec69f-source.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bink2-source
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
   package-windows:
     name: Package (Windows x64)
     needs: [check, linux-check, decoder]
@@ -123,6 +137,11 @@ jobs:
           name: bink2-win64
           path: third-party/bink2-win64
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: bink2-source
+          path: dist
+
       - name: Build release binaries
         run: pwsh -NoProfile -File scripts/build-windows-x64.ps1 -RequireDecoder
 
@@ -135,6 +154,7 @@ jobs:
           path: |
             dist/*.zip
             dist/*.sha256
+            dist/*.tar.gz
           if-no-files-found: error
           retention-days: 30
 
