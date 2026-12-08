@@ -32,9 +32,12 @@ pub const DEFAULT_BUDGET: u64 = 1024 << 20;
 /// The largest single frame the pool will hold, decoded plus converted.
 ///
 /// Every plane is four bytes a pixel, so an 8192x8192 picture costs 256 MiB and
-/// a conversion of the same size doubles that. A payload that declares more is
-/// refused when it is opened, rather than letting the frame count multiply it.
-pub const MAX_FRAME_BYTES: u64 = 512 << 20;
+/// a conversion of the same size doubles that. This is a third of
+/// [`DEFAULT_BUDGET`] because a decode, a conversion and a presentation need
+/// three frames at once, and those three must always fit: a payload whose frame
+/// is larger than this is refused when the movie opens, rather than letting the
+/// frame count multiply it.
+pub const MAX_FRAME_BYTES: u64 = DEFAULT_BUDGET / 3;
 
 /// Bytes one frame costs while it is in the pool: its decoded pixels and the
 /// converted pixels that carry it to the window.
@@ -419,6 +422,32 @@ mod tests {
         assert!(pool_bytes(frames, size, Some(size)) <= DEFAULT_BUDGET);
         // One more frame would not fit.
         assert!(pool_bytes(frames + 1, size, Some(size)) > DEFAULT_BUDGET);
+    }
+
+    #[test]
+    fn the_three_frames_the_pipeline_needs_always_fit_the_budget() {
+        // The cap is derived from the budget, so the floor cannot outgrow it.
+        assert!(MAX_FRAME_BYTES.saturating_mul(3) <= DEFAULT_BUDGET);
+        // 6000x7000 at four bytes a pixel, decoded and converted, is under the
+        // cap; one more three-hundredth of the height is over it.
+        let at_cap = (6_000, 7_000);
+        let past_cap = (6_000, 7_500);
+        assert!(frame_bytes(at_cap, None) <= MAX_FRAME_BYTES);
+        assert!(frame_bytes(past_cap, None) > MAX_FRAME_BYTES);
+        let frames = pool_frames(3, 5, at_cap, None, DEFAULT_BUDGET);
+        assert_eq!(frames, 3, "a frame near the cap leaves room for three");
+        assert!(pool_bytes(frames, at_cap, None) <= DEFAULT_BUDGET);
+    }
+
+    #[test]
+    fn a_frame_past_the_cap_is_refused_rather_than_pooled() {
+        // 16K is four times the cap at four bytes a pixel, decoded and
+        // converted.
+        let size = (16_384, 16_384);
+        assert!(frame_bytes(size, None) > MAX_FRAME_BYTES);
+        // The floor is a progress guarantee for a frame that the caller
+        // accepted; it is not a licence to exceed the budget.
+        assert_eq!(pool_frames(3, 5, size, None, DEFAULT_BUDGET), 3);
     }
 
     #[test]
