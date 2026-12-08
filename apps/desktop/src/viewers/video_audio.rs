@@ -365,6 +365,19 @@ impl Pump {
         }
     }
 
+    /// Ends the run. Whatever the device still holds is thrown away by the
+    /// close, which is an intentional command like a seek, so those frames are
+    /// counted as discarded rather than left as an unexplained difference.
+    fn stop(&mut self) {
+        let queued = self.sink.queued() as u64;
+        self.discarded = self.discarded.saturating_add(queued);
+        self.sink.clear();
+        self.pending.clear();
+        self.playing = false;
+        self.started = false;
+        self.sink.set_playing(false);
+    }
+
     /// Queues sound until the device holds the lead, or the track ends.
     fn fill(&mut self) {
         let lead = (u64::from(self.device_rate()) * LEAD_MS / 1000) as usize;
@@ -801,6 +814,7 @@ fn run(
         status.publish(&pump, ended);
         std::thread::sleep(TICK);
     }
+    pump.stop();
     status.publish(&pump, pump.exhausted && pump.sink.queued() == 0);
     log::debug!(
         "audio producer stopped: records={} decoded={} pushed={} discarded={} repositions={} underruns={}",
@@ -1144,6 +1158,25 @@ mod tests {
         assert_eq!(
             totals.end_underruns, 0,
             "silence after a truncated track is starvation"
+        );
+    }
+
+    #[test]
+    fn a_closed_run_counts_the_queued_samples_as_discarded() {
+        let (mut pump, sink) = pump(1_000_000, 1_920, 24_000);
+        pump.retune(48_000, 1);
+        pump.playing = true;
+        pump.fill();
+        let queued = sink.queued() as u64;
+        assert!(queued > 0);
+        pump.stop();
+        assert_eq!(sink.queued(), 0);
+        assert_eq!(pump.discarded, queued);
+        assert_eq!(pump.lost_samples, 0);
+        let totals = pump.totals();
+        assert_eq!(
+            totals.pushed,
+            totals.played + totals.discarded + totals.lost
         );
     }
 

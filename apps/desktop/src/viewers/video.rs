@@ -1245,6 +1245,7 @@ fn log_reconcile(
     clock_fallbacks: u64,
     stall: Option<Duration>,
     status: &Status,
+    closing: bool,
 ) {
     let span = frame_span(
         info.frame_count,
@@ -1291,13 +1292,17 @@ fn log_reconcile(
     let declared_seconds = audio.declared as f64 / f64::from(audio.source_rate.max(1));
     let underruns_before_end = audio.underruns.saturating_sub(audio.end_underruns);
     // Every device frame the queue accepted either played, was discarded by an
-    // intentional command, or was lost with a device. A difference is frames in
-    // flight when a device was replaced; it is reported, never called played.
+    // intentional command, was lost with a device, or is still queued. The last
+    // of those is only allowed for a run that was cut short: at the end of the
+    // timeline the queue has drained, so anything left there is a truncated tail
+    // and the identity must say so.
+    let queued = if closing { audio.queued as u64 } else { 0 };
     let unaccounted = audio
         .pushed
         .saturating_sub(audio.played)
         .saturating_sub(audio.discarded)
-        .saturating_sub(audio.lost);
+        .saturating_sub(audio.lost)
+        .saturating_sub(queued);
     log::debug!(
         "reconcile audio records={} decoded_src_frames={} pushed_dev_frames={} played_dev_frames={} queued_dev_frames={} discarded_dev_frames={} lost_dev_frames={} unaccounted_dev_frames={unaccounted} audio_exact={} repositions={} device_underruns={} underruns_before_end={underruns_before_end} end_underruns={} clock_fallbacks={clock_fallbacks} reopens={} errors={} declared_src_frames={} source_rate={} device_rate={} src_s={source_seconds:.3} dev_s={device_seconds:.3} declared_s={declared_seconds:.3}",
         audio.records,
@@ -1361,6 +1366,7 @@ fn log_abort(
         clock_fallbacks,
         stall,
         status,
+        true,
     );
 }
 
@@ -2068,6 +2074,7 @@ fn run(
                     clock.underruns(),
                     stall,
                     &status,
+                    false,
                 );
                 announce(&status);
                 std::thread::sleep(Duration::from_millis(5));
