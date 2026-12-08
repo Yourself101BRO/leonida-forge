@@ -90,6 +90,27 @@ impl Info {
     pub fn duration(&self) -> std::time::Duration {
         self.time_of(self.frame_count)
     }
+
+    /// The frame whose presentation time is at or after `time`.
+    ///
+    /// Audio records follow video frames, so this is the record a resynchronized
+    /// audio path must continue from: the one belonging to the instant the media
+    /// clock has reached, never one later than that.
+    pub fn frame_at(&self, time: std::time::Duration) -> u32 {
+        if self.frame_count == 0 {
+            return 0;
+        }
+        match self.rate {
+            Some(rate) if rate > 0.0 => {
+                let seconds = time.as_secs_f64().max(0.0);
+                let index = (seconds * rate).ceil();
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let index = index as u32;
+                index.min(self.frame_count.saturating_sub(1))
+            }
+            _ => 0,
+        }
+    }
 }
 
 /// Where a movie's payload bytes are read from.
@@ -152,6 +173,9 @@ pub struct Movie {
     payload: Payload,
     /// Bytes of the frame currently loaded, reused between frames.
     packet: Vec<u8>,
+    /// Bytes of the frame an audio record is read from. Audio keeps its own
+    /// buffer so its reads never depend on the video decoder's position.
+    audio_packet: Vec<u8>,
     info: Info,
     video: VideoDecoder,
     audio: Vec<Option<AudioDecoder>>,
@@ -213,6 +237,7 @@ impl Movie {
             index,
             payload,
             packet: Vec::new(),
+            audio_packet: Vec::new(),
             info,
             video,
             audio,
@@ -257,24 +282,43 @@ impl Movie {
 
     /// Reads the bytes of one frame into the packet buffer and splits them.
     fn load(&mut self, index: u32) -> Result<kb2::FrameLayout, Error> {
-        let extent = self.index.extent(index)?;
+        Self::load_into(&self.index, &mut self.payload, &mut self.packet, index)
+    }
+
+    /// Reads one frame's bytes into the audio buffer and splits them.
+    fn load_audio(&mut self, index: u32) -> Result<kb2::FrameLayout, Error> {
+        Self::load_into(
+            &self.index,
+            &mut self.payload,
+            &mut self.audio_packet,
+            index,
+        )
+    }
+
+    fn load_into(
+        index: &Index,
+        payload: &mut Payload,
+        buffer: &mut Vec<u8>,
+        frame: u32,
+    ) -> Result<kb2::FrameLayout, Error> {
+        let extent = index.extent(frame)?;
         let len = usize::try_from(extent.len).map_err(|_| {
             Error::Container(kb2::Error::Invalid(
                 "the frame is larger than this platform can address".to_string(),
             ))
         })?;
-        if len > self.packet.len() {
-            self.packet
-                .try_reserve_exact(len - self.packet.len())
+        if len > buffer.len() {
+            buffer
+                .try_reserve_exact(len - buffer.len())
                 .map_err(|err| {
                     Error::Container(kb2::Error::Invalid(format!(
                         "not enough memory for the {len} byte frame: {err}"
                     )))
                 })?;
         }
-        self.packet.resize(len, 0);
-        self.payload.read_exact_at(extent.start, &mut self.packet)?;
-        Ok(self.index.frame_layout(extent, &self.packet)?)
+        buffer.resize(len, 0);
+        payload.read_exact_at(extent.start, buffer)?;
+        Ok(index.frame_layout(extent, buffer)?)
     }
 
     /// Decodes frame `next` into `out`. The caller must advance in order; use
@@ -331,6 +375,35 @@ impl Movie {
         Ok(())
     }
 
+    /// Recreates the audio decoders, so a seek starts them from a clean state
+    /// instead of continuing a stream that no longer follows the record order.
+    pub fn reset_audio(&mut self) {
+        let header = *self.index.header();
+        let mut audio = Vec::with_capacity(self.index.audio_tracks().len());
+        for track in self.index.audio_tracks() {
+            let opened = AudioDecoder::open(&AudioConfig {
+                dct: track.dct,
+                sample_rate: u32::from(track.rate),
+                channels: track.channels,
+                codec_tag: header.codec_tag,
+            })
+            .ok();
+            audio.push(opened);
+        }
+        self.audio = audio;
+        self.audio_scratch = AudioFrame::default();
+    }
+
+    /// The first frame at or after `from` that decodes on its own.
+    pub fn next_independent_at_or_after(&self, from: u32) -> Option<u32> {
+        self.index.next_independent_at_or_after(from)
+    }
+
+    /// Whether one frame is marked independent in the index.
+    pub fn is_independent(&self, index: u32) -> bool {
+        self.index.is_independent(index)
+    }
+
     /// Decodes every frame the record of `index` produces for `track`, appending
     /// the interleaved samples to `out`.
     ///
@@ -345,7 +418,7 @@ impl Movie {
     ) -> Result<usize, Error> {
         out.samples = 0;
         out.data.clear();
-        let layout = self.load(index)?;
+        let layout = self.load_audio(index)?;
         let Some(record) = layout
             .audio
             .get(track)
@@ -360,7 +433,7 @@ impl Movie {
             .get(track)
             .map_or(0, |track| usize::from(track.channels));
         let Self {
-            packet,
+            audio_packet,
             audio,
             audio_scratch,
             ..
@@ -372,7 +445,7 @@ impl Movie {
         // Anything the previous record left behind belongs to this track's
         // stream, so it is handed over before the next record is sent.
         drain_audio(decoder, audio_scratch, channels, out)?;
-        decoder.send(&packet[record])?;
+        decoder.send(&audio_packet[record])?;
         drain_audio(decoder, audio_scratch, channels, out)?;
         Ok(out.samples)
     }
@@ -405,6 +478,25 @@ fn drain_audio(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_at_lands_on_the_frame_the_clock_reached() {
+        let info = Info {
+            width: 2,
+            height: 2,
+            frame_count: 100,
+            rate: Some(30.0),
+            tracks: Vec::new(),
+        };
+        assert_eq!(info.frame_at(std::time::Duration::ZERO), 0);
+        assert_eq!(info.frame_at(std::time::Duration::from_secs(1)), 30);
+        // An instant inside a frame belongs to the frame that follows it.
+        assert_eq!(info.frame_at(std::time::Duration::from_millis(1010)), 31);
+        // The last frame bounds the answer.
+        assert_eq!(info.frame_at(std::time::Duration::from_secs(60)), 99);
+        let no_rate = Info { rate: None, ..info };
+        assert_eq!(no_rate.frame_at(std::time::Duration::from_secs(5)), 0);
+    }
 
     /// Three frames: only frame 0 is marked independent, the others are not.
     fn payload() -> Vec<u8> {

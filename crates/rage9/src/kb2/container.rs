@@ -333,6 +333,29 @@ impl Index {
         }
     }
 
+    /// The first independently decodable frame at or after `from`.
+    ///
+    /// A decoder that has fallen behind can restart at such a frame without
+    /// decoding the ones it skipped, because no frame after it depends on
+    /// them. `None` means the rest of the movie is one dependent run, so there
+    /// is nowhere to restart before the end.
+    pub fn next_independent_at_or_after(&self, from: u32) -> Option<u32> {
+        if from >= self.header.frame_count {
+            return None;
+        }
+        if from == 0 {
+            return Some(0);
+        }
+        let start = from as usize;
+        let end = self.header.frame_count as usize;
+        self.entries.get(start..end).and_then(|entries| {
+            entries
+                .iter()
+                .position(|raw| raw & 1 != 0)
+                .map(|offset| start as u32 + offset as u32)
+        })
+    }
+
     /// Byte range of one frame, from its audio records to the next frame.
     pub fn extent(&self, index: u32) -> Result<FrameExtent, Error> {
         if index >= self.header.frame_count {
