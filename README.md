@@ -68,6 +68,12 @@ GPL-3.0-or-later, the same licence as this repository, because the Bink decoders
 they contain state that licence in their own source headers; the notice names the
 commit and the script that rebuilds them.
 
+The same licence requires the corresponding source wherever the libraries are
+distributed. `scripts/bundle-bink2-source.sh` archives a checkout at the pinned
+commit together with that build script and the configuration it applies, so the
+shipped libraries can be rebuilt from the archive alone. A checkout is refused
+unless its HEAD is the pinned commit and its tree is clean.
+
 ## Testing
 
 `cargo test --workspace` is the regular suite and what CI runs. It needs no game
