@@ -65,6 +65,9 @@ const RECOVERY_SPAN: Duration = Duration::from_secs(2);
 const CANVAS_DEBOUNCE: Duration = Duration::from_millis(200);
 /// Slack allowed before a frame is treated as not yet due.
 const PRESENT_SLACK: Duration = Duration::from_millis(2);
+/// How long the sound queued at the end of a movie may take to play out
+/// before the device is stopped anyway.
+const TAIL_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Transport {
@@ -90,9 +93,10 @@ struct Status {
     skipped: u64,
     /// The decoder could not keep up and no keyframe ahead allowed a restart.
     overload: bool,
+    /// Frames the window queue refused, so the window never saw them.
+    unsent: u64,
     errors: u64,
 }
-
 enum Command {
     Play,
     Pause,
@@ -104,6 +108,47 @@ enum Command {
     Mute(bool),
     /// The video content area in physical pixels.
     Canvas(u32, u32),
+}
+
+/// Where every decoded frame ended up.
+///
+/// A decoded frame reaches the window, is thrown away before conversion, is
+/// thrown away after conversion, or is still held when the transport ends.
+/// Those four are disjoint, so their sum has to equal the number of decoded
+/// frames. Anything else means a path lost a frame without accounting for it.
+#[derive(Default)]
+struct Ledger {
+    decoded: u64,
+    /// Frames handed to the window.
+    shown: u64,
+    /// Frames recycled straight after decode because their time had passed.
+    late: u64,
+    /// Conversion results for a generation that had already been dropped.
+    stale: u64,
+    /// Converted frames a newer one overtook, or that presentation had passed.
+    overtaken: u64,
+    /// Converted frames and queued jobs discarded by a seek or a resize.
+    purged: u64,
+    /// Decoded frames a full queue gave back while their generation was live.
+    returned: u64,
+    /// Converted frames still held when the movie reached its end.
+    left: u64,
+    /// Frames sent again without decoding, after a resize.
+    repaints: u64,
+}
+
+impl Ledger {
+    fn discarded(&self) -> u64 {
+        self.late + self.stale + self.overtaken + self.purged + self.returned + self.left
+    }
+
+    fn total(&self) -> u64 {
+        self.shown + self.discarded()
+    }
+
+    fn consistent(&self) -> bool {
+        self.total() == self.decoded
+    }
 }
 
 struct FrameEvent {
@@ -168,6 +213,14 @@ pub struct VideoViewer {
     fullscreen: bool,
     /// Frames applied since the last throughput report.
     applied: u32,
+    /// Frames the window drew. At most one per tick, because a frame that
+    /// arrives while another is waiting replaces it.
+    painted: u32,
+    /// A frame is in place and has not been drawn yet.
+    needs_paint: bool,
+    /// Frames received over the window's whole life, and frames drawn.
+    received_total: u64,
+    painted_total: u64,
     applied_since: Instant,
     /// The canvas size last sent to the worker, in physical pixels.
     canvas: Option<(u32, u32)>,
@@ -231,6 +284,10 @@ impl VideoViewer {
             muted: false,
             fullscreen: false,
             applied: 0,
+            painted: 0,
+            needs_paint: false,
+            received_total: 0,
+            painted_total: 0,
             applied_since: Instant::now(),
             canvas: None,
             pending_canvas: None,
@@ -264,15 +321,22 @@ impl VideoViewer {
         if changed {
             cx.notify();
         }
+        if self.needs_paint {
+            self.needs_paint = false;
+            self.painted = self.painted.saturating_add(1);
+            self.painted_total = self.painted_total.saturating_add(1);
+        }
         if self.applied > 0 && self.applied_since.elapsed() >= Duration::from_secs(5) {
             let seconds = self.applied_since.elapsed().as_secs_f64();
             log::debug!(
-                "ui applied {} frames in {:.2}s ({:.1} fps)",
+                "ui applied {} frames, drew {} in {:.2}s ({:.1} drawn fps)",
                 self.applied,
+                self.painted,
                 seconds,
-                f64::from(self.applied) / seconds
+                f64::from(self.painted) / seconds
             );
             self.applied = 0;
+            self.painted = 0;
             self.applied_since = Instant::now();
         }
         !disconnected
@@ -324,6 +388,8 @@ impl VideoViewer {
             }
             Message::Frame(event) => {
                 self.applied = self.applied.saturating_add(1);
+                self.received_total = self.received_total.saturating_add(1);
+                self.needs_paint = true;
                 if let State::Ready {
                     frame: shown,
                     status,
@@ -343,6 +409,15 @@ impl VideoViewer {
             }
             Message::Status(status) => {
                 if let State::Ready { status: shown, .. } = &mut self.state {
+                    if status.transport == Transport::Ended && shown.transport != Transport::Ended {
+                        log::debug!(
+                            "window totals received={} drawn={} unsent={} last_frame={}",
+                            self.received_total,
+                            self.painted_total,
+                            status.unsent,
+                            status.frame
+                        );
+                    }
                     *shown = *status;
                 }
             }
@@ -934,8 +1009,8 @@ fn show_now(
     }
     match files::images::render_bgra(pixels, target.0, target.1) {
         Ok(image) => {
-            // A frame the queue cannot take is a presentation delay, and is
-            // counted rather than waited for.
+            // A frame the queue cannot take never reaches the window, so it is
+            // reported apart from a frame that merely arrived late.
             if messages
                 .try_send(Message::Frame(Box::new(FrameEvent {
                     image,
@@ -944,7 +1019,7 @@ fn show_now(
                 })))
                 .is_err()
             {
-                status.late += 1;
+                status.unsent += 1;
             }
             status.frame = index;
         }
@@ -976,7 +1051,7 @@ fn show_converted(
                 })))
                 .is_err()
             {
-                status.late += 1;
+                status.unsent += 1;
             }
             status.frame = converted.index;
         }
@@ -1031,6 +1106,67 @@ fn anchor_clock(clock: &mut Clock, transport: Transport, at: Duration, sink: Opt
     if transport != Transport::Playing {
         clock.hold(at);
     }
+}
+
+/// What the audio path produced and what the device did with it.
+#[derive(Default, Clone, Copy)]
+struct AudioCounts {
+    /// Records the decoder returned samples for.
+    records: u64,
+    /// Sample frames the decoder produced.
+    samples: u64,
+    /// Sample frames the device queue accepted.
+    pushed: u64,
+    /// Samples held back because the device queue was full.
+    tail: usize,
+}
+
+/// Reports where every frame and every audio sample of a finished movie went.
+///
+/// The frame counts are separate populations, so a reader can check that the
+/// movie's own count is the sum of what was decoded and what recovery skipped,
+/// and that every decoded frame is either shown, discarded for a stated reason,
+/// or still held. The audio counts separate what the decoder produced from what
+/// the device accepted and what it consumed, because those differ by the lead
+/// that is still queued when the picture ends.
+fn log_reconcile(
+    ledger: &Ledger,
+    recovery_skipped: u64,
+    info: &Info,
+    audio: AudioCounts,
+    sink: Option<&dyn Sink>,
+    status: &Status,
+) {
+    let AudioCounts {
+        records,
+        samples,
+        pushed,
+        tail,
+    } = audio;
+    log::debug!(
+        "reconcile frames={} decoded={} recovery_skipped={} shown={} late_dropped={} stale={} overtaken={} purged={} returned={} left={} repaints={} unsent={} accounted={} consistent={}",
+        info.frame_count,
+        ledger.decoded,
+        recovery_skipped,
+        ledger.shown,
+        ledger.late,
+        ledger.stale,
+        ledger.overtaken,
+        ledger.purged,
+        ledger.returned,
+        ledger.left,
+        ledger.repaints,
+        status.unsent,
+        ledger.total(),
+        ledger.consistent()
+    );
+    let rate = sink.map_or(0, |sink| sink.rate());
+    let played = sink.map_or(0, |sink| sink.played());
+    let queued = sink.map_or(0, |sink| sink.queued());
+    log::debug!(
+        "reconcile audio records={records} decoded_samples={samples} pushed={pushed} played={played} queued={queued} tail_pending={tail} device_rate={rate} track_rate={}",
+        info.tracks.first().map_or(0, |track| track.rate)
+    );
 }
 
 /// The newest converted frame whose presentation time has come.
@@ -1179,6 +1315,7 @@ fn run(
         dropped: 0,
         skipped: 0,
         overload: false,
+        unsent: 0,
         errors: 0,
     };
     let announce = |status: &Status| {
@@ -1191,12 +1328,15 @@ fn run(
 
     // The opening picture is decoded without starting playback, so the window
     // shows the movie and stays silent until the transport is started.
+    let mut ledger = Ledger::default();
     let mut held: Option<VideoFrame>;
     let mut next_present: u32;
     let mut scratch = VideoFrame::default();
     match converter.acquire(Duration::from_secs(1)) {
         Some(mut frame) => match movie.decode_next(&mut frame) {
             Ok(index) => {
+                ledger.decoded += 1;
+                ledger.shown += 1;
                 show_now(&frame, output, index, messages, &mut status);
                 next_present = index.saturating_add(1);
                 held = Some(frame);
@@ -1222,8 +1362,11 @@ fn run(
         info.time_of(movie.position()),
         sink.as_deref(),
     );
-    let mut audio_cursor = movie.position();
+    let mut audio_cursor = movie.position().saturating_sub(1);
     let mut pushed_frames = 0u64;
+    let mut audio_records = 0u64;
+    let mut audio_samples = 0u64;
+    let mut recovery_skipped = 0u64;
     let mut published = Instant::now();
     let mut decode_total = Duration::ZERO;
     let mut convert_total = Duration::ZERO;
@@ -1244,6 +1387,10 @@ fn run(
     let mut retry: Option<(u64, u32, Duration, VideoFrame, Duration)> = None;
     let mut reopen_at = Instant::now();
     let mut starved_at: Option<Instant> = None;
+    // When the picture ended, so the audio tail is not waited for forever.
+    let mut ended_at: Option<Instant> = None;
+    // Whether the device has been stopped after that tail played out.
+    let mut tail_stopped = false;
     let mut stalls = 0u64;
     let mut presented_count = 0u32;
     let mut beat_at = Instant::now();
@@ -1380,12 +1527,14 @@ fn run(
                         // Frames converted for the old size are stale, and the
                         // held frame is the only picture worth keeping.
                         generation = generation.wrapping_add(1);
-                        converter.purge();
+                        ledger.purged += converter.purge() as u64;
                         for (_, converted) in std::mem::take(&mut pending) {
+                            ledger.purged += 1;
                             status.dropped += 1;
                             converter.recycle(converted.frame);
                         }
                         if let Some((_, _, _, frame, _)) = retry.take() {
+                            ledger.purged += 1;
                             status.dropped += 1;
                             converter.recycle(frame);
                         }
@@ -1398,6 +1547,7 @@ fn run(
                             overload_since = None;
                         }
                         if let Some(frame) = held.as_ref() {
+                            ledger.repaints += 1;
                             show_now(frame, output, status.frame, messages, &mut status);
                         }
                         log::debug!(
@@ -1438,6 +1588,7 @@ fn run(
         let drain_start = Instant::now();
         while let Some(converted) = converter.try_next() {
             if converted.generation != generation {
+                ledger.stale += 1;
                 converter.recycle(converted.frame);
                 continue;
             }
@@ -1457,6 +1608,7 @@ fn run(
             while let Some(index) = newest_due(&pending, now) {
                 let converted = pending.remove(&index).expect("due frame");
                 if index < next_present {
+                    ledger.overtaken += 1;
                     status.skipped += 1;
                     converter.recycle(converted.frame);
                     continue;
@@ -1464,6 +1616,7 @@ fn run(
                 let overtaken: Vec<u32> = pending.range(..index).map(|(&older, _)| older).collect();
                 for older in overtaken {
                     if let Some(stale) = pending.remove(&older) {
+                        ledger.overtaken += 1;
                         status.skipped += 1;
                         converter.recycle(stale.frame);
                     }
@@ -1473,6 +1626,7 @@ fn run(
                 let shown = Instant::now();
                 let frame = show_converted(converted, messages, &mut status);
                 present_total += shown.elapsed();
+                ledger.shown += 1;
                 if let Some(previous) = held.replace(frame) {
                     converter.recycle(previous);
                 }
@@ -1499,13 +1653,15 @@ fn run(
             let target = ((ratio * f64::from(info.frame_count)).round() as u32)
                 .min(info.frame_count.saturating_sub(1));
             generation = generation.wrapping_add(1);
-            converter.purge();
+            ledger.purged += converter.purge() as u64;
             let discarded = pending.len();
             for (_, converted) in std::mem::take(&mut pending) {
+                ledger.purged += 1;
                 status.dropped += 1;
                 converter.recycle(converted.frame);
             }
             if let Some((_, _, _, frame, _)) = retry.take() {
+                ledger.purged += 1;
                 status.dropped += 1;
                 converter.recycle(frame);
             }
@@ -1560,6 +1716,8 @@ fn run(
             };
             match movie.decode_next(&mut frame) {
                 Ok(index) => {
+                    ledger.decoded += 1;
+                    ledger.shown += 1;
                     show_now(&frame, output, index, messages, &mut status);
                     next_present = index.saturating_add(1);
                     if let Some(previous) = held.replace(frame) {
@@ -1598,6 +1756,25 @@ fn run(
         }
 
         if status.transport != Transport::Playing {
+            // The sound queued when the picture ended still belongs to the
+            // movie, so the device is stopped only once it has played out.
+            if status.transport == Transport::Ended
+                && !tail_stopped
+                && let Some(sink) = &sink
+                && (sink.queued() == 0 || ended_at.is_some_and(|at| at.elapsed() > TAIL_GRACE))
+            {
+                tail_stopped = true;
+                if sink.queued() > 0 {
+                    log::warn!(
+                        "audio tail did not drain: queued={} played={}",
+                        sink.queued(),
+                        sink.played()
+                    );
+                } else {
+                    log::debug!("audio tail drained: played={}", sink.played());
+                }
+                sink.set_playing(false);
+            }
             if published.elapsed() >= PUBLISH_INTERVAL {
                 published = Instant::now();
                 announce(&status);
@@ -1606,30 +1783,36 @@ fn run(
             continue;
         }
 
-        if movie.position() >= info.frame_count {
-            if pending.is_empty() && converter.in_flight() == 0 {
-                status.transport = Transport::Ended;
-                if let Some(sink) = &sink {
-                    sink.set_playing(false);
-                }
-                announce(&status);
-            }
-            std::thread::sleep(Duration::from_millis(5));
-            continue;
-        }
-
-        // Under overload the picture holds while media time keeps running, so
-        // the movie still ends when its time is over instead of pretending to
-        // play forever.
-        if status.overload && clock.read(sink.as_deref()) >= info.duration() {
+        // The movie is over when its timeline is, not when the decoder has
+        // produced its last frame. Decoding runs ahead of the clock, so ending
+        // on the frame count alone would cut the sound off before its end, and
+        // under overload the picture never reaches its last frame at all.
+        let finished = movie.position() >= info.frame_count || status.overload;
+        if finished
+            && clock.read(sink.as_deref()) >= info.duration()
+            && pending.is_empty()
+            && converter.in_flight() == 0
+        {
+            ledger.left = pending.len() as u64;
             status.transport = Transport::Ended;
-            if let Some(sink) = &sink {
-                sink.set_playing(false);
-            }
+            ended_at = Some(Instant::now());
             log::debug!(
-                "overload end: position={} skipped={}",
+                "end: position={} overload={}",
                 movie.position(),
-                status.skipped
+                status.overload
+            );
+            log_reconcile(
+                &ledger,
+                recovery_skipped,
+                &info,
+                AudioCounts {
+                    records: audio_records,
+                    samples: audio_samples,
+                    pushed: pushed_frames,
+                    tail: audio.pending.len(),
+                },
+                sink.as_deref(),
+                &status,
             );
             announce(&status);
             std::thread::sleep(Duration::from_millis(5));
@@ -1659,6 +1842,8 @@ fn run(
                 if let Ok(samples) = movie.decode_audio(selected, audio_cursor, &mut audio.frame)
                     && samples > 0
                 {
+                    audio_records = audio_records.saturating_add(1);
+                    audio_samples = audio_samples.saturating_add(samples as u64);
                     match resampler.as_mut() {
                         Some(resampler) => resampler.process(&audio.frame.data, &mut audio.pending),
                         None => audio.pending.extend_from_slice(&audio.frame.data),
@@ -1671,10 +1856,20 @@ fn run(
             audio_total += audio_started.elapsed();
         }
 
+        // With no frames left there is nothing to decode, so the loop only
+        // keeps the sound and the clock going until the timeline is over. An
+        // overload is different: the decoder may still be restartable at a
+        // keyframe, so it falls through to the recovery check.
+        if movie.position() >= info.frame_count {
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        }
+
         // A decoded frame the pool's queue could not take keeps its place, so
         // order is never disturbed to make room.
         if let Some((queued_generation, index, due, frame, decode)) = retry.take() {
             if queued_generation != generation {
+                ledger.returned += 1;
                 converter.recycle(frame);
             } else {
                 match converter.submit(queued_generation, index, due, frame, decode) {
@@ -1721,21 +1916,24 @@ fn run(
                     // Work from the line the decoder just left is not the same
                     // timeline any more.
                     generation = generation.wrapping_add(1);
-                    converter.purge();
+                    ledger.purged += converter.purge() as u64;
                     for older in pending
                         .range(..restart)
                         .map(|(&older, _)| older)
                         .collect::<Vec<_>>()
                     {
                         if let Some(converted) = pending.remove(&older) {
+                            ledger.overtaken += 1;
                             status.skipped += 1;
                             converter.recycle(converted.frame);
                         }
                     }
                     if let Some((_, _, _, frame, _)) = retry.take() {
+                        ledger.purged += 1;
                         converter.recycle(frame);
                     }
                     status.skipped += u64::from(restart.saturating_sub(index));
+                    recovery_skipped += u64::from(restart.saturating_sub(index));
                     next_present = restart;
                     if status.overload {
                         status.overload = false;
@@ -1825,12 +2023,14 @@ fn run(
         let decode = started.elapsed();
         decode_total += decode;
         decoded = decoded.saturating_add(1);
+        ledger.decoded += 1;
         // A frame whose time has already gone cannot be shown without holding
         // back the frame after it, so it returns to the pool unconverted. The
         // decode itself cannot be skipped: the frames after it depend on it,
         // which is what makes conversion the cheapest place to drop it.
         let shown_at = clock.read(sink.as_deref());
         if info.time_of(index) + LATE_TOLERANCE < shown_at {
+            ledger.late += 1;
             status.skipped += 1;
             converter.recycle(frame);
             next_present = next_present.max(index.saturating_add(1));
@@ -1840,6 +2040,7 @@ fn run(
                 .collect::<Vec<_>>()
             {
                 if let Some(converted) = pending.remove(&older) {
+                    ledger.overtaken += 1;
                     status.skipped += 1;
                     converter.recycle(converted.frame);
                 }
