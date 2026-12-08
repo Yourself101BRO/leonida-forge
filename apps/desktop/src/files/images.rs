@@ -103,22 +103,35 @@ fn decode_scaled_jpeg(bytes: &[u8], max_side: u32) -> Result<DynamicImage, Strin
 /// Builds a GPUI image from RGBA bytes. GPUI expects BGRA, so red and blue
 /// are swapped here. The length must be `width * height * 4`.
 pub fn render_rgba(rgba: Vec<u8>, width: u32, height: u32) -> Result<Arc<RenderImage>, String> {
-    let expected = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|pixels| pixels.checked_mul(4))
-        .ok_or_else(|| "the image dimensions overflow".to_string())?;
-    if rgba.len() != expected {
-        return Err(format!(
-            "the image holds {} bytes, not the {expected} its dimensions need",
-            rgba.len()
-        ));
-    }
-    let mut image = RgbaImage::from_raw(width, height, rgba)
-        .ok_or_else(|| "the image dimensions do not match its bytes".to_string())?;
+    let mut image = image_buffer(rgba, width, height)?;
     for pixel in image.pixels_mut() {
         pixel.0.swap(0, 2);
     }
     Ok(Arc::new(RenderImage::new([Frame::new(image)])))
+}
+
+/// Builds a GPUI image from bytes already in the BGRA order it uploads.
+///
+/// The movie converter writes BGRA directly, so presenting a frame costs no
+/// channel-swapping pass over the pixels.
+pub fn render_bgra(bgra: Vec<u8>, width: u32, height: u32) -> Result<Arc<RenderImage>, String> {
+    let image = image_buffer(bgra, width, height)?;
+    Ok(Arc::new(RenderImage::new([Frame::new(image)])))
+}
+
+fn image_buffer(bytes: Vec<u8>, width: u32, height: u32) -> Result<RgbaImage, String> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| "the image dimensions overflow".to_string())?;
+    if bytes.len() != expected {
+        return Err(format!(
+            "the image holds {} bytes, not the {expected} its dimensions need",
+            bytes.len()
+        ));
+    }
+    RgbaImage::from_raw(width, height, bytes)
+        .ok_or_else(|| "the image dimensions do not match its bytes".to_string())
 }
 
 /// GPUI expects BGRA pixels.
@@ -171,6 +184,13 @@ mod tests {
         let image = render_rgba(vec![10, 20, 30, 40], 1, 1).unwrap();
         assert_eq!(&image.as_bytes(0).unwrap()[..4], &[30, 20, 10, 40]);
         assert!(render_rgba(vec![0; 3], 1, 1).is_err());
+    }
+
+    #[test]
+    fn bgra_render_image_keeps_the_channel_order_and_checks_length() {
+        let image = render_bgra(vec![10, 20, 30, 40], 1, 1).unwrap();
+        assert_eq!(&image.as_bytes(0).unwrap()[..4], &[10, 20, 30, 40]);
+        assert!(render_bgra(vec![0; 3], 1, 1).is_err());
     }
 
     #[test]

@@ -2863,11 +2863,13 @@ dependencies = [
 name = "lforge-media"
 version = "0.1.0"
 dependencies = [
+ "lforge-binary",
  "lforge-bink2",
  "lforge-rage9",
  "log",
  "symphonia-core",
  "symphonia-opus",
+ "tempfile",
 ]
 
 [[package]]

@@ -5,6 +5,9 @@
 //! fields a decoder needs to initialise. Nothing is decoded and no bytes are
 //! copied; every accessor borrows the payload it was parsed from.
 
+use std::io::{Read, Seek, SeekFrom};
+use std::ops::Range;
+
 use super::{
     AUDIO_ARRAY_LEN, Error, HEADER_LEN, INDEX_LEN, Limits, MAGIC_J, MAGIC_N, Variant, invalid,
     le_u32,
@@ -69,40 +72,124 @@ pub struct FrameParts<'a> {
     pub audio: Vec<&'a [u8]>,
 }
 
-/// A validated view over one KB2 payload.
+/// Random access to the bytes of one payload.
+///
+/// The payload is not held in memory: the index is read once, and a frame's
+/// bytes are read when that frame is decoded. A byte slice and a file-backed
+/// [`lforge_binary::Source`] both implement this.
+pub trait PayloadSource {
+    /// Payload length in bytes.
+    fn len(&self) -> u64;
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Reads exactly `buf.len()` bytes at `offset`. A range outside the
+    /// payload is an error, never a short read.
+    fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), Error>;
+}
+
+impl PayloadSource for &[u8] {
+    fn len(&self) -> u64 {
+        <[u8]>::len(self) as u64
+    }
+
+    fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
+        let start = usize::try_from(offset).map_err(|_| invalid("the payload offset overflows"))?;
+        let end = start
+            .checked_add(buf.len())
+            .ok_or_else(|| invalid("the payload offset overflows"))?;
+        let bytes = self
+            .get(start..end)
+            .ok_or_else(|| invalid("the payload is truncated"))?;
+        buf.copy_from_slice(bytes);
+        Ok(())
+    }
+}
+
+fn read_error(err: std::io::Error) -> Error {
+    invalid(format!("the payload could not be read: {err}"))
+}
+
+impl PayloadSource for lforge_binary::Source {
+    fn len(&self) -> u64 {
+        lforge_binary::Source::len(self)
+    }
+
+    fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
+        let end = offset
+            .checked_add(buf.len() as u64)
+            .ok_or_else(|| invalid("the payload offset overflows"))?;
+        if end > lforge_binary::Source::len(self) {
+            return Err(invalid("the payload is truncated"));
+        }
+        self.seek(SeekFrom::Start(offset)).map_err(read_error)?;
+        self.read_exact(buf).map_err(read_error)
+    }
+}
+
+/// The validated header, audio descriptors and frame index of one payload.
+///
+/// Reading the index is the only pass over the whole payload's bookkeeping; the
+/// frame data itself is never touched here.
 #[derive(Debug, Clone)]
-pub struct Container<'a> {
-    bytes: &'a [u8],
+pub struct Index {
     header: Header,
     tracks: Vec<AudioTrack>,
     /// Raw index entries, low bit included.
     entries: Vec<u32>,
+    len: u64,
 }
 
-const AUD_USEDCT: u16 = 0x1000;
-const AUD_STEREO: u16 = 0x2000;
+/// One frame's byte range inside the payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameExtent {
+    pub index: u32,
+    pub independent: bool,
+    /// Payload offset of the frame's first audio record.
+    pub start: u64,
+    /// Frame bytes, audio records and the video packet together.
+    pub len: u64,
+}
 
-impl<'a> Container<'a> {
+/// Byte ranges of one frame's packets, relative to the frame's own bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameLayout {
+    pub index: u32,
+    pub independent: bool,
+    pub video: Range<usize>,
+    pub audio: Vec<Range<usize>>,
+}
+
+impl Index {
     /// Parses and validates the header, the audio descriptors and the frame
-    /// index. Every stored offset is checked against the payload.
-    pub fn parse(bytes: &'a [u8], limits: &Limits) -> Result<Self, Error> {
-        let variant = match bytes.get(..4) {
-            Some(magic) if magic == MAGIC_J => Variant::J,
-            Some(magic) if magic == MAGIC_N => Variant::N,
-            _ => return Err(Error::NotKB2),
-        };
-        if bytes.len() < HEADER_LEN {
+    /// index. Every stored offset is checked against the payload length.
+    pub fn parse(source: &mut impl PayloadSource, limits: &Limits) -> Result<Self, Error> {
+        let len = source.len();
+        if len < HEADER_LEN as u64 {
             return Err(invalid("the header is truncated"));
         }
-        if bytes.len() as u64 > limits.max_len {
+        if len > limits.max_len {
             return Err(invalid(format!(
-                "the payload is {} bytes, more than the {} byte limit",
-                bytes.len(),
+                "the payload is {len} bytes, more than the {} byte limit",
                 limits.max_len
             )));
         }
+        if len > u64::from(u32::MAX) {
+            return Err(invalid(format!(
+                "the payload is {len} bytes, larger than a 32-bit frame offset can address"
+            )));
+        }
+        let mut head = [0u8; HEADER_LEN];
+        source.read_exact_at(0, &mut head)?;
+        let variant = match &head[..4] {
+            magic if magic == MAGIC_J => Variant::J,
+            magic if magic == MAGIC_N => Variant::N,
+            _ => return Err(Error::NotKB2),
+        };
         let at =
-            |offset: usize| le_u32(bytes, offset).ok_or_else(|| invalid("the header is truncated"));
+            |offset: usize| le_u32(&head, offset).ok_or_else(|| invalid("the header is truncated"));
         let frame_count = at(0x08)?;
         let width = at(0x14)?;
         let height = at(0x18)?;
@@ -130,14 +217,16 @@ impl<'a> Container<'a> {
         }
 
         let descriptors = HEADER_LEN + AUDIO_ARRAY_LEN * tracks as usize;
-        if descriptors > bytes.len() {
+        if descriptors as u64 > len {
             return Err(invalid("the audio descriptors are truncated"));
         }
+        let mut block = vec![0u8; AUDIO_ARRAY_LEN * tracks as usize];
+        source.read_exact_at(HEADER_LEN as u64, &mut block)?;
         let mut audio = Vec::with_capacity(tracks as usize);
         for index in 0..tracks as usize {
-            let max_decoded = at(HEADER_LEN + 4 * index)?;
-            let rate_flags = at(HEADER_LEN + 4 * tracks as usize + 4 * index)?;
-            let id = at(HEADER_LEN + 8 * tracks as usize + 4 * index)?;
+            let max_decoded = le_u32(&block, 4 * index).unwrap_or(0);
+            let rate_flags = le_u32(&block, 4 * tracks as usize + 4 * index).unwrap_or(0);
+            let id = le_u32(&block, 8 * tracks as usize + 4 * index).unwrap_or(0);
             let rate = (rate_flags & 0xFFFF) as u16;
             let track_flags = (rate_flags >> 16) as u16;
             if rate == 0 {
@@ -153,16 +242,22 @@ impl<'a> Container<'a> {
         }
 
         let entries_len = frame_count as usize + 1;
-        let table_end = descriptors
-            .checked_add(entries_len * INDEX_LEN)
+        let table_len = entries_len
+            .checked_mul(INDEX_LEN)
             .ok_or_else(|| invalid("the frame index length overflows"))?;
-        if table_end > bytes.len() {
+        let table_end = descriptors
+            .checked_add(table_len)
+            .ok_or_else(|| invalid("the frame index length overflows"))?;
+        if table_end as u64 > len {
             return Err(invalid("the frame index is truncated"));
         }
+        let mut table = vec![0u8; table_len];
+        source.read_exact_at(descriptors as u64, &mut table)?;
         let mut entries = Vec::with_capacity(entries_len);
         let mut previous = 0u32;
         for index in 0..entries_len {
-            let raw = at(descriptors + index * INDEX_LEN)?;
+            let raw = le_u32(&table, index * INDEX_LEN)
+                .ok_or_else(|| invalid("the frame index is truncated"))?;
             let offset = raw & !1;
             if index > 0 && offset < previous {
                 return Err(invalid(format!(
@@ -178,20 +273,18 @@ impl<'a> Container<'a> {
             ));
         }
         let extent = entries[entries_len - 1] & !1;
-        if extent as usize != bytes.len() {
+        if u64::from(extent) != len {
             return Err(invalid(format!(
-                "the last frame entry holds {extent:#x}, not the payload length {:#x}",
-                bytes.len()
+                "the last frame entry holds {extent:#x}, not the payload length {len:#x}"
             )));
         }
 
         let mut codec_tag = [0u8; 4];
-        codec_tag.copy_from_slice(&bytes[..4]);
+        codec_tag.copy_from_slice(&head[..4]);
         let mut extradata = [0u8; 4];
-        extradata.copy_from_slice(&bytes[0x24..0x28]);
+        extradata.copy_from_slice(&head[0x24..0x28]);
 
         Ok(Self {
-            bytes,
             header: Header {
                 variant,
                 codec_tag,
@@ -205,6 +298,7 @@ impl<'a> Container<'a> {
             },
             tracks: audio,
             entries,
+            len,
         })
     }
 
@@ -220,6 +314,15 @@ impl<'a> Container<'a> {
         self.header.frame_count
     }
 
+    /// Payload length the index was validated against.
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
     /// Whether the frame decodes without the previous one. The first frame
     /// always does; later frames carry the marker in the low bit of their own
     /// index entry.
@@ -231,38 +334,57 @@ impl<'a> Container<'a> {
     }
 
     /// Byte range of one frame, from its audio records to the next frame.
-    fn frame_range(&self, index: u32) -> Option<(usize, usize)> {
-        let start = (*self.entries.get(index as usize)? & !1) as usize;
-        let end = (*self.entries.get(index as usize + 1)? & !1) as usize;
-        if start >= end || end > self.bytes.len() {
-            return None;
-        }
-        Some((start, end))
-    }
-
-    /// The video packet and audio records of one frame.
-    pub fn frame(&self, index: u32) -> Result<FrameParts<'a>, Error> {
+    pub fn extent(&self, index: u32) -> Result<FrameExtent, Error> {
         if index >= self.header.frame_count {
             return Err(invalid(format!(
                 "frame {index} is past the {} frame count",
                 self.header.frame_count
             )));
         }
-        let (start, end) = self
-            .frame_range(index)
+        let start = self
+            .entries
+            .get(index as usize)
+            .map(|raw| u64::from(raw & !1))
             .ok_or_else(|| invalid(format!("frame {index} has no byte range")))?;
-        let mut at = start;
+        let end = self
+            .entries
+            .get(index as usize + 1)
+            .map(|raw| u64::from(raw & !1))
+            .ok_or_else(|| invalid(format!("frame {index} has no byte range")))?;
+        if start >= end || end > self.len {
+            return Err(invalid(format!("frame {index} has no byte range")));
+        }
+        Ok(FrameExtent {
+            index,
+            independent: self.is_independent(index),
+            start,
+            len: end - start,
+        })
+    }
+
+    /// Splits one frame's bytes into its audio records and its video packet.
+    ///
+    /// `bytes` is the frame's own range: `extent.len` bytes starting at
+    /// `extent.start`. Record sizes are checked against the frame end, so a
+    /// truncated record is an error rather than a short packet.
+    pub fn frame_layout(&self, extent: FrameExtent, bytes: &[u8]) -> Result<FrameLayout, Error> {
+        if bytes.len() as u64 != extent.len {
+            return Err(invalid("the frame bytes do not match the frame extent"));
+        }
+        let end = bytes.len();
+        let mut at = 0usize;
         let mut audio = Vec::with_capacity(self.tracks.len());
         for track in 0..self.tracks.len() {
-            if at + 4 > end {
+            let Some(header) = bytes.get(at..at + 4) else {
                 return Err(invalid(format!(
-                    "frame {index} track {track} has no record inside the frame"
+                    "frame {} track {track} has no record inside the frame",
+                    extent.index
                 )));
-            }
-            let size = le_u32(self.bytes, at).unwrap_or(0) as usize;
+            };
+            let size = u32::from_le_bytes(header.try_into().expect("four bytes")) as usize;
             if size == 0 {
                 at += 4;
-                audio.push(&self.bytes[at..at]);
+                audio.push(at..at);
                 continue;
             }
             let data = at + 4;
@@ -271,17 +393,82 @@ impl<'a> Container<'a> {
                 .filter(|next| *next <= end)
                 .ok_or_else(|| {
                     invalid(format!(
-                        "frame {index} track {track} record ends past the frame"
+                        "frame {} track {track} record ends past the frame",
+                        extent.index
                     ))
                 })?;
-            audio.push(&self.bytes[data..next]);
+            audio.push(data..next);
             at = next;
         }
-        Ok(FrameParts {
-            index,
-            independent: self.is_independent(index),
-            video: &self.bytes[at..end],
+        Ok(FrameLayout {
+            index: extent.index,
+            independent: extent.independent,
+            video: at..end,
             audio,
+        })
+    }
+}
+
+/// A validated view over one whole KB2 payload held in memory.
+#[derive(Debug, Clone)]
+pub struct Container<'a> {
+    bytes: &'a [u8],
+    index: Index,
+}
+
+const AUD_USEDCT: u16 = 0x1000;
+const AUD_STEREO: u16 = 0x2000;
+
+impl<'a> Container<'a> {
+    /// Parses and validates the header, the audio descriptors and the frame
+    /// index. Every stored offset is checked against the payload.
+    pub fn parse(bytes: &'a [u8], limits: &Limits) -> Result<Self, Error> {
+        let index = Index::parse(&mut &*bytes, limits)?;
+        Ok(Self { bytes, index })
+    }
+
+    pub fn header(&self) -> &Header {
+        self.index.header()
+    }
+
+    /// The validated index this view was parsed with.
+    pub fn index(&self) -> &Index {
+        &self.index
+    }
+
+    pub fn audio_tracks(&self) -> &[AudioTrack] {
+        self.index.audio_tracks()
+    }
+
+    pub fn frame_count(&self) -> u32 {
+        self.index.frame_count()
+    }
+
+    /// Whether the frame decodes without the previous one. The first frame
+    /// always does; later frames carry the marker in the low bit of their own
+    /// index entry.
+    pub fn is_independent(&self, index: u32) -> bool {
+        self.index.is_independent(index)
+    }
+
+    /// The video packet and audio records of one frame.
+    pub fn frame(&self, index: u32) -> Result<FrameParts<'a>, Error> {
+        let extent = self.index.extent(index)?;
+        let start =
+            usize::try_from(extent.start).map_err(|_| invalid("the payload offset overflows"))?;
+        let end = usize::try_from(extent.start + extent.len)
+            .map_err(|_| invalid("the payload offset overflows"))?;
+        let bytes = &self.bytes[start..end];
+        let layout = self.index.frame_layout(extent, bytes)?;
+        Ok(FrameParts {
+            index: layout.index,
+            independent: layout.independent,
+            video: &bytes[layout.video],
+            audio: layout
+                .audio
+                .iter()
+                .map(|range| &bytes[range.clone()])
+                .collect(),
         })
     }
 }

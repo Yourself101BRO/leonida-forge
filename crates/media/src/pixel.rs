@@ -58,6 +58,22 @@ pub fn frame_to_rgba(frame: &VideoFrame, out: &mut Vec<u8>) -> Option<(u32, u32)
     frame_to_rgba_with(frame, out, DEFAULT_THREADS)
 }
 
+/// Converts a frame into `out` in the byte order GPUI uploads.
+///
+/// The channel swap happens inside the conversion instead of in a second pass
+/// over the output, so presentation does not pay for an extra copy.
+pub fn frame_to_bgra(frame: &VideoFrame, out: &mut Vec<u8>) -> Option<(u32, u32)> {
+    frame_to_bgra_with(frame, out, DEFAULT_THREADS)
+}
+
+pub fn frame_to_bgra_with(
+    frame: &VideoFrame,
+    out: &mut Vec<u8>,
+    threads: usize,
+) -> Option<(u32, u32)> {
+    frame_to_with(frame, out, threads, Order::Bgra)
+}
+
 /// Converts a frame into `out`, split into `threads` bands of rows.
 ///
 /// Every plane is validated against the frame size once, up front, so the row
@@ -68,6 +84,36 @@ pub fn frame_to_rgba_with(
     frame: &VideoFrame,
     out: &mut Vec<u8>,
     threads: usize,
+) -> Option<(u32, u32)> {
+    frame_to_with(frame, out, threads, Order::Rgba)
+}
+
+/// The order the four output bytes are written in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Order {
+    Rgba,
+    /// Blue and red swapped, which is what GPUI's image upload expects.
+    Bgra,
+}
+
+impl Order {
+    fn write(self, pixel: &mut [u8], color: [u8; 4]) {
+        let (first, second, third) = match self {
+            Order::Rgba => (color[0], color[1], color[2]),
+            Order::Bgra => (color[2], color[1], color[0]),
+        };
+        pixel[0] = first;
+        pixel[1] = second;
+        pixel[2] = third;
+        pixel[3] = color[3];
+    }
+}
+
+fn frame_to_with(
+    frame: &VideoFrame,
+    out: &mut Vec<u8>,
+    threads: usize,
+    order: Order,
 ) -> Option<(u32, u32)> {
     let width = frame.width() as usize;
     let height = frame.height() as usize;
@@ -103,7 +149,7 @@ pub fn frame_to_rgba_with(
     let stride = width * 4;
     let band = height.div_ceil(threads.max(1)).max(1);
     if band >= height {
-        convert_band_from(frame, out, 0);
+        convert_band_from(frame, out, 0, order);
         return Some((width as u32, height as u32));
     }
     let mut start = 0usize;
@@ -111,7 +157,7 @@ pub fn frame_to_rgba_with(
         for rows in out.chunks_mut(band * stride) {
             let count = rows.len() / stride;
             let frame = &*frame;
-            scope.spawn(move || convert_band_from(frame, rows, start));
+            scope.spawn(move || convert_band_from(frame, rows, start, order));
             start += count;
         }
     });
@@ -131,12 +177,32 @@ pub fn frame_to_rgba_scaled(
     target: (u32, u32),
     threads: usize,
 ) -> Option<(u32, u32)> {
+    frame_to_scaled(frame, out, target, threads, Order::Rgba)
+}
+
+/// [`frame_to_rgba_scaled`] in the byte order GPUI uploads.
+pub fn frame_to_bgra_scaled(
+    frame: &VideoFrame,
+    out: &mut Vec<u8>,
+    target: (u32, u32),
+    threads: usize,
+) -> Option<(u32, u32)> {
+    frame_to_scaled(frame, out, target, threads, Order::Bgra)
+}
+
+fn frame_to_scaled(
+    frame: &VideoFrame,
+    out: &mut Vec<u8>,
+    target: (u32, u32),
+    threads: usize,
+    order: Order,
+) -> Option<(u32, u32)> {
     let (target_w, target_h) = (target.0 as usize, target.1 as usize);
     if target_w == 0 || target_h == 0 {
         return None;
     }
     if target.0 == frame.width() && target.1 == frame.height() {
-        return frame_to_rgba_with(frame, out, threads);
+        return frame_to_with(frame, out, threads, order);
     }
     let width = frame.width() as usize;
     let height = frame.height() as usize;
@@ -172,6 +238,7 @@ pub fn frame_to_rgba_scaled(
         height,
         target_w,
         target_h,
+        order,
     };
     if band >= target_h {
         scale.rows(frame, out, 0);
@@ -195,6 +262,7 @@ struct Scale {
     height: usize,
     target_w: usize,
     target_h: usize,
+    order: Order,
 }
 
 impl Scale {
@@ -217,13 +285,12 @@ impl Scale {
                 let u = average(chroma_u, cx0, cx1, cy0, cy1);
                 let v = average(chroma_v, cx0, cx1, cy0, cy1);
                 let color = to_rgba(y as i32, u as i32, v as i32);
-                pixel[0] = color[0];
-                pixel[1] = color[1];
-                pixel[2] = color[2];
-                pixel[3] = match alpha {
+                let alpha = match alpha {
                     Some(plane) => average(plane, x0, x1, y0, y1),
                     None => 255,
                 };
+                self.order
+                    .write(pixel, [color[0], color[1], color[2], alpha]);
             }
         }
     }
@@ -267,7 +334,7 @@ fn to_rgba(y: i32, u: i32, v: i32) -> [u8; 4] {
 }
 
 /// Converts the rows held by `out`, whose first row is `start` in the frame.
-fn convert_band_from(frame: &VideoFrame, out: &mut [u8], start: usize) {
+fn convert_band_from(frame: &VideoFrame, out: &mut [u8], start: usize, order: Order) {
     let width = frame.width() as usize;
     let planes = frame.planes();
     let (luma, chroma_u, chroma_v) = (&planes[0], &planes[1], &planes[2]);
@@ -286,11 +353,9 @@ fn convert_band_from(frame: &VideoFrame, out: &mut [u8], start: usize) {
                     break;
                 }
                 let at = column * 4;
-                let color = to_rgba(i32::from(luma_row[column]), u, v);
-                output[at] = color[0];
-                output[at + 1] = color[1];
-                output[at + 2] = color[2];
-                output[at + 3] = alpha.map_or(255, |plane| plane.data[row * plane.stride + column]);
+                let mut color = to_rgba(i32::from(luma_row[column]), u, v);
+                color[3] = alpha.map_or(255, |plane| plane.data[row * plane.stride + column]);
+                order.write(&mut output[at..at + 4], color);
             }
         }
     }
@@ -429,6 +494,26 @@ mod tests {
         for threads in [2usize, 3, 4, 8, 16] {
             frame_to_rgba_with(&source, &mut banded, threads);
             assert_eq!(serial, banded, "{threads} bands differ");
+        }
+    }
+
+    #[test]
+    fn bgra_is_rgba_with_red_and_blue_swapped() {
+        let source = frame(5, 3, 100, 160, 60);
+        let mut rgba = Vec::new();
+        let mut bgra = Vec::new();
+        frame_to_rgba(&source, &mut rgba).expect("converted");
+        frame_to_bgra(&source, &mut bgra).expect("converted");
+        assert_eq!(rgba.len(), bgra.len());
+        for (rgba, bgra) in rgba.chunks(4).zip(bgra.chunks(4)) {
+            assert_eq!(bgra, &[rgba[2], rgba[1], rgba[0], rgba[3]][..]);
+        }
+        // The scaled path swaps the same way.
+        frame_to_rgba_scaled(&source, &mut rgba, (3, 2), 2).expect("converted");
+        frame_to_bgra_scaled(&source, &mut bgra, (3, 2), 2).expect("converted");
+        assert_eq!(rgba.len(), 3 * 2 * 4);
+        for (rgba, bgra) in rgba.chunks(4).zip(bgra.chunks(4)) {
+            assert_eq!(bgra, &[rgba[2], rgba[1], rgba[0], rgba[3]][..]);
         }
     }
 }

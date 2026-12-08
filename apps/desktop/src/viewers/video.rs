@@ -1,13 +1,18 @@
 //! The video player of one BK2 movie: surface, transport and timeline.
 //!
-//! A worker thread owns the decoding session and the audio device. The window
-//! sends commands and renders the newest frame it was handed, so the UI thread
-//! never touches the decoder and a stalled device cannot freeze the window.
+//! The payload is spooled to an anonymous temporary file and read a packet at a
+//! time, so memory does not grow with the movie. A worker thread owns the
+//! decoding session and the audio device; a small persistent pool converts the
+//! decoded frames and the worker presents them in frame order against the
+//! device clock. The window sends commands and renders the newest frame it was
+//! handed, so the UI thread never touches the decoder, a full queue or a worker
+//! join.
 //!
-//! Frames are converted from limited range BT.601 4:2:0 to full range RGBA
-//! because every observed payload stores that matrix. An alpha-carrying
-//! payload keeps its alpha plane.
+//! Frames are converted from limited range BT.601 4:2:0 to the BGRA order the
+//! window uploads because every observed payload stores that matrix. An
+//! alpha-carrying payload keeps its alpha plane.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,8 +24,9 @@ use gpui::{
     MouseMoveEvent, Pixels, Point, Render, Task, Window, div, img, prelude::*, px, rgb,
 };
 use lforge_bink2::{AudioFrame, VideoFrame};
-use lforge_media::Resampler;
-use lforge_media::bink::{Info, Movie};
+use lforge_media::bink::{Info, Movie, Payload};
+use lforge_media::pipeline::{self, Config, Converted, Converter};
+use lforge_media::{Resampler, pixel};
 use lforge_rage9::kb2::Limits;
 
 use crate::audio::{Output, Sink};
@@ -30,21 +36,23 @@ use crate::files::{self, Access};
 use crate::ui;
 use crate::ui::theme;
 
-/// The largest payload the player will hold in memory.
-///
-/// The movie is read whole because the container's frame index is consulted at
-/// arbitrary offsets while decoding and seeking, and the decoder session borrows
-/// that buffer for its lifetime. The limit is therefore a memory budget, not a
-/// format limit: the corpus maximum is 373,705,456 bytes (356 MiB), and a larger
-/// entry is refused with its size rather than truncated. Raising it needs the
-/// streaming work described in the notes, not a bigger number.
-const MAX_MOVIE_BYTES: u64 = 400 << 20;
 /// How often a status is published while nothing else changes.
 const PUBLISH_INTERVAL: Duration = Duration::from_millis(100);
 /// Sound queued ahead of the clock, so the device cannot run dry.
 const AUDIO_LEAD_MS: u64 = 200;
+/// How far ahead of the playback clock frames are decoded and converted.
+///
+/// This is the pipeline's prebuffer: deep enough to hide one conversion, short
+/// enough that a pause or seek throws away little work.
+const PREBUFFER: Duration = Duration::from_millis(150);
 /// Lateness that counts as a dropped frame rather than jitter.
 const LATE_TOLERANCE: Duration = Duration::from_millis(100);
+/// Lag after which the clock is moved to the movie's position.
+///
+/// A decoder slower than the clip cannot catch up by dropping frames, because
+/// packets must be decoded in order; the lag is bounded here and the sound is
+/// skipped to match, so the picture keeps moving at the decoder's rate.
+const MAX_LAG: Duration = Duration::from_millis(500);
 /// How long the picture area must hold still before buffers are rebuilt.
 const CANVAS_DEBOUNCE: Duration = Duration::from_millis(200);
 
@@ -65,6 +73,8 @@ struct Status {
     selected: usize,
     device: String,
     late: u64,
+    /// Frames decoded for reference state but dropped before conversion.
+    dropped: u64,
     errors: u64,
 }
 
@@ -666,6 +676,9 @@ impl Render for VideoViewer {
                                 .when(status.late > 0, |element| {
                                     element.child(format!("{} late frames", status.late))
                                 })
+                                .when(status.dropped > 0, |element| {
+                                    element.child(format!("{} dropped frames", status.dropped))
+                                })
                                 .when(status.errors > 0, |element| {
                                     element.child(format!("{} decode errors", status.errors))
                                 }),
@@ -700,6 +713,7 @@ fn ratio_at(position: Point<Pixels>, surface: Bounds<Pixels>) -> f64 {
 }
 
 /// Converts one frame into RGBA at the output size, scaling in the same pass.
+#[cfg(test)]
 fn convert(
     frame: &VideoFrame,
     out: &mut Vec<u8>,
@@ -806,73 +820,126 @@ impl OutputPolicy {
     }
 }
 
-/// One frame handed to the window, with what it cost to produce.
-struct Presented {
-    index: u32,
-    decode: Duration,
-    convert: Duration,
-}
-
-/// Decodes the next frame, converts it and hands it to the window.
-fn present(
-    movie: &mut Movie<'_>,
-    frame: &mut VideoFrame,
-    rgba: &mut Vec<u8>,
-    output: Option<(u32, u32)>,
-    status: &mut Status,
-    messages: &SyncSender<Message>,
-) -> Result<Presented, String> {
-    let started = Instant::now();
-    let index = movie
-        .decode_next(frame)
-        .map_err(|error| error.to_string())?;
-    let decode = started.elapsed();
-    let started = Instant::now();
-    let (width, height) = convert(frame, rgba, output)?;
-    let image = files::images::render_rgba(std::mem::take(rgba), width, height)?;
-    let convert = started.elapsed();
-    // A frame the queue cannot take is a presentation delay, and is counted.
-    if messages
-        .try_send(Message::Frame(Box::new(FrameEvent {
-            image,
-            index,
-            alpha: frame.has_alpha(),
-        })))
-        .is_err()
-    {
-        status.late += 1;
-    }
-    status.frame = index;
-    Ok(Presented {
-        index,
-        decode,
-        convert,
-    })
-}
-
-/// Converts the frame already decoded at a new output size.
+/// Converts a decoded frame at the output size and hands it to the window now.
 ///
-/// A canvas change must show something before the next frame is decoded, and
-/// while paused there is no next frame at all, so the held frame is converted
-/// again rather than advancing the movie.
-fn repaint(
+/// Used for the opening picture, a seek target and a resize, where the frame
+/// already on screen has to follow a command before the pipeline has anything
+/// newer. The conversion runs on this thread because it is one frame.
+fn show_now(
     frame: &VideoFrame,
-    rgba: &mut Vec<u8>,
     output: Option<(u32, u32)>,
     index: u32,
     messages: &SyncSender<Message>,
-) -> Result<(), String> {
-    if frame.width() == 0 || frame.height() == 0 {
-        return Ok(());
+    status: &mut Status,
+) {
+    let target = output.unwrap_or((frame.width(), frame.height()));
+    let mut pixels = Vec::new();
+    if pixel::frame_to_bgra_scaled(frame, &mut pixels, target, pixel::DEFAULT_THREADS).is_none() {
+        log::error!("frame {index} has no usable planes");
+        status.errors += 1;
+        return;
     }
-    let (width, height) = convert(frame, rgba, output)?;
-    let image = files::images::render_rgba(std::mem::take(rgba), width, height)?;
-    let _ = messages.try_send(Message::Frame(Box::new(FrameEvent {
-        image,
-        index,
-        alpha: frame.has_alpha(),
-    })));
-    Ok(())
+    match files::images::render_bgra(pixels, target.0, target.1) {
+        Ok(image) => {
+            // A frame the queue cannot take is a presentation delay, and is
+            // counted rather than waited for.
+            if messages
+                .try_send(Message::Frame(Box::new(FrameEvent {
+                    image,
+                    index,
+                    alpha: frame.has_alpha(),
+                })))
+                .is_err()
+            {
+                status.late += 1;
+            }
+            status.frame = index;
+        }
+        Err(reason) => {
+            log::error!("frame {index} could not be presented: {reason}");
+            status.errors += 1;
+        }
+    }
+}
+
+/// Hands one frame the conversion pool produced to the window.
+fn show_converted(
+    converted: Converted,
+    messages: &SyncSender<Message>,
+    status: &mut Status,
+) -> VideoFrame {
+    if converted.width == 0 || converted.height == 0 {
+        log::error!("frame {} converted to nothing", converted.index);
+        status.errors += 1;
+        return converted.frame;
+    }
+    match files::images::render_bgra(converted.pixels, converted.width, converted.height) {
+        Ok(image) => {
+            if messages
+                .try_send(Message::Frame(Box::new(FrameEvent {
+                    image,
+                    index: converted.index,
+                    alpha: converted.alpha,
+                })))
+                .is_err()
+            {
+                status.late += 1;
+            }
+            status.frame = converted.index;
+        }
+        Err(reason) => {
+            log::error!("frame {} could not be presented: {reason}", converted.index);
+            status.errors += 1;
+        }
+    }
+    converted.frame
+}
+
+/// Opens the output device for one track, with the current volume and mute.
+fn open_sink(
+    info: &Info,
+    track: usize,
+    volume: f32,
+    muted: bool,
+) -> (Option<Box<dyn Sink>>, Option<Resampler>, u16) {
+    let Some(track) = info.tracks.get(track) else {
+        return (None, None, 0);
+    };
+    let Ok(output) = Output::open(u32::from(track.rate)) else {
+        return (None, None, track.channels);
+    };
+    // The device decides the rate it consumes; the track's own rate is
+    // converted to it instead of being played at the wrong speed.
+    let resampler = Resampler::new(u32::from(track.rate), output.rate(), track.channels);
+    output.set_volume(volume);
+    output.set_muted(muted);
+    (Some(Box::new(output)), Some(resampler), track.channels)
+}
+
+/// Explains a decode stall: what the pipeline holds and where the clock is.
+#[allow(clippy::too_many_arguments)]
+fn log_starvation(
+    movie: &Movie,
+    next_present: u32,
+    pending: &BTreeMap<u32, Converted>,
+    converter: &Converter,
+    due: Duration,
+    now: Duration,
+    sink: Option<&dyn Sink>,
+    held: bool,
+) {
+    log::debug!(
+        "waiting for a frame: position={} next={next_present} pending={:?} queue={} inflight={} idle={} due={:.3} now={:.3} played={} queued={} held={held}",
+        movie.position(),
+        pending.keys().copied().collect::<Vec<_>>(),
+        converter.queued(),
+        converter.in_flight(),
+        converter.idle_frames(),
+        due.as_secs_f64(),
+        now.as_secs_f64(),
+        sink.map_or(0, |sink| sink.played()),
+        sink.map_or(0, |sink| sink.queued()),
+    );
 }
 
 fn run(
@@ -885,17 +952,19 @@ fn run(
     cancel: &AtomicBool,
 ) {
     let _ = &access;
-    let bytes = match core
-        .read(&root, resource.as_ref(), MAX_MOVIE_BYTES, cancel)
-        .map_err(|error| error.to_string())
-    {
-        Ok(bytes) => bytes,
+    // The payload is spooled into an anonymous temporary file: memory stays at
+    // one frame, seeking is direct, and nothing is written inside the
+    // installation. The container's 32-bit offsets and the temporary volume's
+    // free space are the limits, and either reports an error rather than a
+    // truncated movie.
+    let source = match core.spool(&root, &resource, cancel) {
+        Ok(source) => source,
         Err(reason) => {
-            let _ = messages.try_send(Message::Failed(reason));
+            let _ = messages.try_send(Message::Failed(reason.to_string()));
             return;
         }
     };
-    let mut movie = match Movie::open(&bytes, &Limits::default()) {
+    let mut movie = match Movie::open(Payload::File(source), &Limits::addressable()) {
         Ok(movie) => movie,
         Err(reason) => {
             let _ = messages.try_send(Message::Failed(reason.to_string()));
@@ -903,36 +972,43 @@ fn run(
         }
     };
     let info = movie.info().clone();
-    // Resolution policy: the canvas decides by default, and an override keeps a
-    // native or capped output for acceptance runs of a fixed size.
-    let policy = OutputPolicy::from_env();
-    let mut output = policy.size(info.width, info.height, None);
     log::debug!(
-        "decoder {}",
+        "decoder {} payload {} bytes",
         if lforge_bink2::is_available() {
             lforge_bink2::version()
         } else {
             "unavailable".to_string()
-        }
+        },
+        movie.payload_len()
     );
 
-    let mut sink: Option<Box<dyn Sink>> = None;
-    let mut resampler: Option<Resampler> = None;
+    // Resolution policy: the canvas decides by default, and an override keeps a
+    // native or capped output for acceptance runs of a fixed size.
+    let policy = OutputPolicy::from_env();
+    let mut output = policy.size(info.width, info.height, None);
+
+    // Concurrency follows the largest picture the movie can produce, so a
+    // resize does not restart the pool. The queue holds about one prebuffer.
+    let workers = pipeline::workers_for(None, (info.width, info.height));
+    let rate = info.rate.unwrap_or(30.0).max(1.0);
+    let queue = ((PREBUFFER.as_secs_f64() * rate).ceil() as usize).clamp(2, 16);
+    let frames = (queue + workers + 1).max(pipeline::DEFAULT_FRAMES);
+    let mut converter = Converter::start(Config {
+        workers,
+        frames,
+        queue,
+        target: output,
+    });
+    log::debug!("pipeline workers={workers} frames={frames} queue={queue} output={output:?}");
+
+    let mut volume = 1.0f32;
+    let mut muted = false;
     let mut selected = 0usize;
-    let mut audio = AudioTrack::default();
-    if let Some(track) = info.tracks.first()
-        && let Ok(output) = Output::open(u32::from(track.rate))
-    {
-        audio.channels = track.channels;
-        // The device decides the rate it consumes; the track's own rate is
-        // converted to it instead of being played at the wrong speed.
-        resampler = Some(Resampler::new(
-            u32::from(track.rate),
-            output.rate(),
-            track.channels,
-        ));
-        sink = Some(Box::new(output));
-    }
+    let (mut sink, mut resampler, channels) = open_sink(&info, selected, volume, muted);
+    let mut audio = AudioTrack {
+        channels,
+        ..AudioTrack::default()
+    };
 
     let mut status = Status {
         transport: Transport::Paused,
@@ -946,6 +1022,7 @@ fn run(
             .map(|sink| sink.name().to_string())
             .unwrap_or_default(),
         late: 0,
+        dropped: 0,
         errors: 0,
     };
     let announce = |status: &Status| {
@@ -956,50 +1033,112 @@ fn run(
         status: status.clone(),
     })));
 
-    let mut frame = VideoFrame::default();
-    let mut scratch = VideoFrame::default();
-    let mut rgba = Vec::new();
-    let mut clock = Clock::new();
-    let mut audio_cursor = 0u32;
-    let mut pushed_frames = 0u64;
-    let mut published = Instant::now();
-    let mut stalls = 0u64;
-    let mut decode_total = Duration::ZERO;
-    let mut convert_total = Duration::ZERO;
-    let mut staged = 0u32;
-    let mut last_transport = status.transport;
-    let mut last_selected = status.selected;
-
     // The opening picture is decoded without starting playback, so the window
     // shows the movie and stays silent until the transport is started.
-    if let Err(reason) = present(
-        &mut movie,
-        &mut frame,
-        &mut rgba,
-        output,
-        &mut status,
-        messages,
-    ) {
-        log::error!("worker stopped: {reason}");
-        let _ = messages.try_send(Message::Failed(reason));
-        return;
+    let mut held: Option<VideoFrame>;
+    let mut next_present: u32;
+    let mut scratch = VideoFrame::default();
+    match converter.acquire(Duration::from_secs(1)) {
+        Some(mut frame) => match movie.decode_next(&mut frame) {
+            Ok(index) => {
+                show_now(&frame, output, index, messages, &mut status);
+                next_present = index.saturating_add(1);
+                held = Some(frame);
+            }
+            Err(reason) => {
+                log::error!("worker stopped: {reason}");
+                let _ = messages.try_send(Message::Failed(reason.to_string()));
+                return;
+            }
+        },
+        None => {
+            log::error!("worker stopped: no frame became free");
+            let _ = messages.try_send(Message::Failed("no frame became free".to_string()));
+            return;
+        }
     }
     announce(&status);
+
+    let mut clock = Clock::new();
+    clock.start(info.time_of(movie.position()), sink.as_deref());
+    let mut audio_cursor = movie.position();
+    let mut pushed_frames = 0u64;
+    let mut published = Instant::now();
+    let mut decode_total = Duration::ZERO;
+    let mut convert_total = Duration::ZERO;
+    let mut decoded = 0u32;
+    let mut converted_count = 0u32;
+    let mut audio_total = Duration::ZERO;
+    let mut cycle_total = Duration::ZERO;
+    let mut wait_total = Duration::ZERO;
+    let mut cycle_start = Instant::now();
+    let mut high_water = 0usize;
+    let mut last_transport = status.transport;
+    let mut last_selected = status.selected;
+    let mut generation = 0u64;
+    let mut pending: BTreeMap<u32, Converted> = BTreeMap::new();
+    let mut retry: Option<(u64, u32, Duration, VideoFrame, Duration)> = None;
+    let mut reopen_at = Instant::now();
+    let mut starved_at: Option<Instant> = None;
+    let mut stalls = 0u64;
+    let mut gaps = 0u64;
+    let mut presented_count = 0u32;
+    let mut beat_at = Instant::now();
 
     loop {
         if cancel.load(Ordering::Relaxed) {
             log::debug!("worker stopped: cancelled");
             return;
         }
+        if status.transport != Transport::Ended && beat_at.elapsed() >= Duration::from_secs(2) {
+            beat_at = Instant::now();
+            log::debug!(
+                "beat position={} next={next_present} presented={presented_count} decoded={decoded} dropped={} late={} pending={} queue={} inflight={} idle={}",
+                movie.position(),
+                status.dropped,
+                status.late,
+                pending.len(),
+                converter.queued(),
+                converter.in_flight(),
+                converter.idle_frames(),
+            );
+        }
+
+        // A lost device is reopened at the movie's position, at most once every
+        // two seconds; the picture keeps the wall clock in between.
+        let lost = sink.as_deref().and_then(|sink| sink.lost());
+        if let Some(reason) = lost
+            && Instant::now() >= reopen_at
+        {
+            log::warn!("audio device lost: {reason}");
+            let (new_sink, new_resampler, channels) = open_sink(&info, selected, volume, muted);
+            audio.pending.clear();
+            audio.frame = AudioFrame::default();
+            audio.channels = channels;
+            resampler = new_resampler;
+            sink = new_sink;
+            if let Some(sink) = &sink {
+                sink.set_playing(status.transport == Transport::Playing);
+            }
+            audio_cursor = movie.position();
+            clock.start(info.time_of(movie.position()), sink.as_deref());
+            status.device = sink
+                .as_ref()
+                .map(|sink| sink.name().to_string())
+                .unwrap_or_default();
+            reopen_at = Instant::now() + Duration::from_secs(2);
+            announce(&status);
+        }
+
         let mut seek_to: Option<f64> = None;
         loop {
             match commands.try_recv() {
                 Ok(Command::Play) => {
                     if status.transport != Transport::Playing {
                         status.transport = Transport::Playing;
-                        // The sound resumes with the picture on screen.
-                        audio_cursor = status.frame;
-                        clock.start(info.time_of(movie.position()), sink.as_deref());
+                        // The sound resumes with the picture on screen; the
+                        // queued samples were queued against this same clock.
+                        clock.start(info.time_of(status.frame), sink.as_deref());
                         if let Some(sink) = &sink {
                             sink.set_playing(true);
                         }
@@ -1036,29 +1175,44 @@ fn run(
                         if let Some(sink) = &sink {
                             sink.clear();
                         }
-                        clock.start(info.time_of(movie.position()), sink.as_deref());
+                        clock.start(info.time_of(status.frame), sink.as_deref());
                     }
                 }
-                Ok(Command::Volume(volume)) => {
+                Ok(Command::Volume(value)) => {
+                    volume = value;
                     if let Some(sink) = &sink {
-                        sink.set_volume(volume);
+                        sink.set_volume(value);
                     }
                 }
-                Ok(Command::Mute(muted)) => {
+                Ok(Command::Mute(value)) => {
+                    muted = value;
                     if let Some(sink) = &sink {
-                        sink.set_muted(muted);
+                        sink.set_muted(value);
                     }
                 }
                 Ok(Command::Canvas(width, height)) => {
                     let wanted = policy.size(info.width, info.height, Some((width, height)));
                     if wanted != output {
                         output = wanted;
-                        if let Err(reason) =
-                            repaint(&frame, &mut rgba, output, status.frame, messages)
-                        {
-                            log::error!("worker stopped: {reason}");
-                            let _ = messages.try_send(Message::Failed(reason));
-                            return;
+                        converter.set_target(output);
+                        // Frames converted for the old size are stale, and the
+                        // held frame is the only picture worth keeping.
+                        generation = generation.wrapping_add(1);
+                        converter.purge();
+                        for (_, converted) in std::mem::take(&mut pending) {
+                            status.dropped += 1;
+                            converter.recycle(converted.frame);
+                        }
+                        if let Some((_, _, _, frame, _)) = retry.take() {
+                            status.dropped += 1;
+                            converter.recycle(frame);
+                        }
+                        // The discarded frames will never be shown, so
+                        // presentation resumes at the next frame the decoder
+                        // produces rather than waiting for one that is gone.
+                        next_present = movie.position();
+                        if let Some(frame) = held.as_ref() {
+                            show_now(frame, output, status.frame, messages, &mut status);
                         }
                         log::debug!(
                             "canvas {}x{} -> output {:?} of {}x{}",
@@ -1094,11 +1248,88 @@ fn run(
             announce(&status);
         }
 
+        // Take every converted frame, keeping only this generation's work.
+        while let Some(converted) = converter.try_next() {
+            if converted.generation != generation {
+                converter.recycle(converted.frame);
+                continue;
+            }
+            convert_total += converted.convert;
+            converted_count = converted_count.saturating_add(1);
+            pending.insert(converted.index, converted);
+        }
+        high_water = high_water.max(converter.queued() + converter.in_flight());
+
+        // Present in frame order, one frame each time its presentation time
+        // arrives. Waiting for the clock here is what keeps the picture paced;
+        // a frame that is already past is presented immediately and counted.
+        if status.transport == Transport::Playing {
+            let now = clock.read(sink.as_deref());
+            while let Some((&index, converted)) = pending.first_key_value() {
+                if index != next_present {
+                    if index < next_present {
+                        let stale = pending.remove(&index).expect("stale frame");
+                        status.dropped += 1;
+                        converter.recycle(stale.frame);
+                        continue;
+                    }
+                    gaps = gaps.wrapping_add(1);
+                    if gaps.is_multiple_of(400) {
+                        log::debug!(
+                            "waiting for frame {next_present}: position={} pending={:?} queue={} inflight={} idle={}",
+                            movie.position(),
+                            pending.keys().copied().collect::<Vec<_>>(),
+                            converter.queued(),
+                            converter.in_flight(),
+                            converter.idle_frames(),
+                        );
+                    }
+                    break;
+                }
+                let due = converted.due;
+                if due > now + Duration::from_millis(2) {
+                    break;
+                }
+                let converted = pending.remove(&index).expect("due frame");
+                let late = now > due + LATE_TOLERANCE;
+                let frame = show_converted(converted, messages, &mut status);
+                if let Some(previous) = held.replace(frame) {
+                    converter.recycle(previous);
+                }
+                next_present = index.saturating_add(1);
+                gaps = 0;
+                presented_count = presented_count.saturating_add(1);
+                if late {
+                    status.late += 1;
+                }
+                if index % 30 == 0 {
+                    let drift = now.as_secs_f64() - due.as_secs_f64();
+                    log::debug!(
+                        "frame {index} drift_ms={:.1} late={} dropped={}",
+                        drift * 1000.0,
+                        status.late,
+                        status.dropped
+                    );
+                }
+            }
+        }
+
         if let Some(ratio) = seek_to {
             let target = ((ratio * f64::from(info.frame_count)).round() as u32)
                 .min(info.frame_count.saturating_sub(1));
+            generation = generation.wrapping_add(1);
+            converter.purge();
+            let discarded = pending.len();
+            for (_, converted) in std::mem::take(&mut pending) {
+                status.dropped += 1;
+                converter.recycle(converted.frame);
+            }
+            if let Some((_, _, _, frame, _)) = retry.take() {
+                status.dropped += 1;
+                converter.recycle(frame);
+            }
             match movie.seek(target, &mut scratch) {
-                Ok(target) => status.frame = target,
+                Ok(_) => {}
                 Err(reason) => {
                     log::error!("worker stopped: seek {reason}");
                     status.errors += 1;
@@ -1115,7 +1346,46 @@ fn run(
             if let Some(sink) = &sink {
                 sink.clear();
             }
-            clock.start(info.time_of(movie.position()), sink.as_deref());
+            // The target frame is shown here: while paused nothing else
+            // decodes, and while playing the frame is due now.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let frame = loop {
+                if let Some(frame) = converter.acquire(Duration::from_millis(20)) {
+                    break Some(frame);
+                }
+                // Purged jobs still finishing hand their frames back through
+                // the result channel; take them so a frame is free again.
+                while let Some(converted) = converter.try_next() {
+                    converter.recycle(converted.frame);
+                }
+                if Instant::now() >= deadline || cancel.load(Ordering::Relaxed) {
+                    break None;
+                }
+            };
+            let Some(mut frame) = frame else {
+                log::error!("worker stopped: no frame became free after a seek");
+                let _ = messages.try_send(Message::Failed(
+                    "no frame became free after a seek".to_string(),
+                ));
+                return;
+            };
+            match movie.decode_next(&mut frame) {
+                Ok(index) => {
+                    show_now(&frame, output, index, messages, &mut status);
+                    next_present = index.saturating_add(1);
+                    if let Some(previous) = held.replace(frame) {
+                        converter.recycle(previous);
+                    }
+                }
+                Err(reason) => {
+                    log::error!("worker stopped: {reason}");
+                    status.errors += 1;
+                    announce(&status);
+                    let _ = messages.try_send(Message::Failed(reason.to_string()));
+                    return;
+                }
+            }
+            clock.start(info.time_of(status.frame), sink.as_deref());
             if status.transport == Transport::Playing
                 && let Some(sink) = &sink
             {
@@ -1125,25 +1395,8 @@ fn run(
             if status.transport == Transport::Ended {
                 status.transport = Transport::Paused;
             }
-            // While paused nothing else decodes, so the frame moved to is shown here.
-            if status.transport != Transport::Playing {
-                match present(
-                    &mut movie,
-                    &mut frame,
-                    &mut rgba,
-                    output,
-                    &mut status,
-                    messages,
-                ) {
-                    Ok(presented) => status.frame = presented.index,
-                    Err(reason) => {
-                        log::error!("worker stopped: {reason}");
-                        status.errors += 1;
-                        announce(&status);
-                        let _ = messages.try_send(Message::Failed(reason));
-                        return;
-                    }
-                }
+            if discarded > 0 {
+                log::debug!("seek discarded {discarded} queued frames");
             }
             announce(&status);
             published = Instant::now();
@@ -1151,16 +1404,23 @@ fn run(
         }
 
         if status.transport != Transport::Playing {
+            if published.elapsed() >= PUBLISH_INTERVAL {
+                published = Instant::now();
+                announce(&status);
+            }
             std::thread::sleep(Duration::from_millis(20));
             continue;
         }
 
         if movie.position() >= info.frame_count {
-            status.transport = Transport::Ended;
-            if let Some(sink) = &sink {
-                sink.set_playing(false);
+            if pending.is_empty() && converter.in_flight() == 0 {
+                status.transport = Transport::Ended;
+                if let Some(sink) = &sink {
+                    sink.set_playing(false);
+                }
+                announce(&status);
             }
-            announce(&status);
+            std::thread::sleep(Duration::from_millis(5));
             continue;
         }
 
@@ -1169,6 +1429,7 @@ fn run(
         // is doing. Without this the clock stops with the queue and the picture
         // waits for a time that cannot arrive.
         if let Some(sink) = sink.as_deref() {
+            let audio_started = Instant::now();
             let lead = Duration::from_millis(AUDIO_LEAD_MS);
             let rate = f64::from(sink.rate()).max(1.0);
             let mut guard = 0u32;
@@ -1195,73 +1456,143 @@ fn run(
                 audio_cursor += 1;
                 guard += 1;
             }
+            audio_total += audio_started.elapsed();
         }
 
-        // Hold the decoder back until the frame is due, so presentation follows
-        // the clock rather than the decoder's speed.
+        // A decoded frame the pool's queue could not take keeps its place, so
+        // order is never disturbed to make room.
+        if let Some((queued_generation, index, due, frame, decode)) = retry.take() {
+            if queued_generation != generation {
+                converter.recycle(frame);
+            } else {
+                match converter.submit(queued_generation, index, due, frame, decode) {
+                    Ok(()) => {}
+                    Err(frame) => {
+                        retry = Some((queued_generation, index, due, *frame, decode));
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                }
+            }
+            continue;
+        }
+
         let index = movie.position();
         let due = info.time_of(index);
-        let now = clock.read(sink.as_deref());
-        if due > now + Duration::from_millis(2) {
-            stalls += 1;
+        let mut now = clock.read(sink.as_deref());
+        cycle_total += cycle_start.elapsed();
+        cycle_start = Instant::now();
+
+        // A decoder slower than the clip cannot stay in step by dropping
+        // frames: packets have to be decoded in order, so skipping one freezes
+        // the picture instead of catching up. The clock is moved to the movie's
+        // position instead, with the sound skipped to match, so the picture
+        // keeps moving and the lag stays bounded. The rate this misses is
+        // reported as lateness, not hidden.
+        if now > due + MAX_LAG {
+            log::debug!(
+                "resync: lag_ms={:.0} position={index}",
+                (now - due).as_secs_f64() * 1000.0
+            );
+            clock.start(due, sink.as_deref());
+            audio.pending.clear();
+            audio.frame = AudioFrame::default();
+            if let Some(resampler) = resampler.as_mut() {
+                resampler.reset();
+            }
+            audio_cursor = index;
+            if let Some(sink) = &sink {
+                sink.clear();
+            }
+            now = clock.read(sink.as_deref());
+        }
+
+        // Decode up to one prebuffer ahead of the clock, so conversion overlaps
+        // the next decode instead of following it.
+        if due > now + PREBUFFER {
+            stalls = stalls.wrapping_add(1);
             if stalls.is_multiple_of(200) {
                 log::debug!(
-                    "waiting: index={index} due={:.3} now={:.3} played={} queued={}",
+                    "waiting: position={} due={:.3} now={:.3} played={} queued={} pending={:?} next={next_present}",
+                    movie.position(),
                     due.as_secs_f64(),
                     now.as_secs_f64(),
                     sink.as_deref().map_or(0, |sink| sink.played()),
-                    sink.as_deref().map_or(0, |sink| sink.queued())
+                    sink.as_deref().map_or(0, |sink| sink.queued()),
+                    pending.keys().copied().collect::<Vec<_>>(),
                 );
             }
-            std::thread::sleep((due - now).min(Duration::from_millis(20)));
+            std::thread::sleep(
+                (due - now - PREBUFFER).clamp(Duration::from_millis(1), Duration::from_millis(10)),
+            );
+            wait_total += cycle_start.elapsed();
+            cycle_start = Instant::now();
             continue;
         }
         stalls = 0;
 
-        let presented = match present(
-            &mut movie,
-            &mut frame,
-            &mut rgba,
-            output,
-            &mut status,
-            messages,
-        ) {
-            Ok(presented) => presented,
+        let Some(frame) = converter.acquire(Duration::from_millis(5)) else {
+            if starved_at.is_none_or(|since| since.elapsed() >= Duration::from_secs(1)) {
+                log_starvation(
+                    &movie,
+                    next_present,
+                    &pending,
+                    &converter,
+                    due,
+                    now,
+                    sink.as_deref(),
+                    held.is_some(),
+                );
+                starved_at = Some(Instant::now());
+            }
+            std::thread::sleep(Duration::from_millis(1));
+            continue;
+        };
+        starved_at = None;
+        let mut frame = frame;
+        let started = Instant::now();
+        let index = match movie.decode_next(&mut frame) {
+            Ok(index) => index,
             Err(reason) => {
                 log::error!("worker stopped: {reason}");
                 status.errors += 1;
                 announce(&status);
-                let _ = messages.try_send(Message::Failed(reason));
+                let _ = messages.try_send(Message::Failed(reason.to_string()));
                 return;
             }
         };
-        decode_total += presented.decode;
-        convert_total += presented.convert;
-        staged = staged.saturating_add(1);
-        let shown = clock.read(sink.as_deref());
-        if shown > due + LATE_TOLERANCE {
-            status.late += 1;
+        let decode = started.elapsed();
+        decode_total += decode;
+        decoded = decoded.saturating_add(1);
+        if let Err(frame) = converter.submit(generation, index, due, frame, decode) {
+            retry = Some((generation, index, due, *frame, decode));
         }
-        if index % 30 == 0 {
-            let drift = shown.as_secs_f64() - due.as_secs_f64();
+
+        // Decode and conversion now run on different threads, so their costs
+        // are the stage throughputs, not one worker's serial time.
+        if converted_count >= 150 {
+            let count = f64::from(converted_count);
             log::debug!(
-                "frame {index} drift_ms={:.1} late={}",
-                drift * 1000.0,
-                status.late
-            );
-        }
-        // Decode and conversion share the worker thread, so their cost is the
-        // worker's own throughput; what the window paints is counted separately.
-        if staged >= 150 {
-            let count = f64::from(staged);
-            log::debug!(
-                "stage decode_ms={:.2} convert_ms={:.2} over {staged} frames",
+                "stage decode_ms={:.2} convert_ms={:.2} audio_ms={:.2} cycle_ms={:.2} wait_ms={:.2} over {converted_count} frames decoded={decoded} dropped={} late={} queue={} inflight={} high_water={high_water} pool={}",
                 decode_total.as_secs_f64() * 1000.0 / count,
-                convert_total.as_secs_f64() * 1000.0 / count
+                convert_total.as_secs_f64() * 1000.0 / count,
+                audio_total.as_secs_f64() * 1000.0 / count,
+                cycle_total.as_secs_f64() * 1000.0 / count,
+                wait_total.as_secs_f64() * 1000.0 / count,
+                status.dropped,
+                status.late,
+                converter.queued(),
+                converter.in_flight(),
+                converter.idle_frames()
             );
             decode_total = Duration::ZERO;
             convert_total = Duration::ZERO;
-            staged = 0;
+            audio_total = Duration::ZERO;
+            cycle_total = Duration::ZERO;
+            wait_total = Duration::ZERO;
+            cycle_start = Instant::now();
+            converted_count = 0;
+            decoded = 0;
+            high_water = 0;
         }
         if index % 150 == 0
             && let Some(sink) = sink.as_deref()

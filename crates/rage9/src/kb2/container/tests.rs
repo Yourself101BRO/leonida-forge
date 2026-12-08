@@ -147,3 +147,98 @@ fn an_audio_record_past_the_frame_is_refused() {
     let container = Container::parse(&payload, &Limits::default()).expect("parses");
     assert!(container.frame(0).is_err());
 }
+
+/// A sparse payload larger than the whole-file buffer it replaced.
+///
+/// The test never materialises the payload: two frames span 600 MiB and only
+/// the eight byte first frame is read. The index is read once, which is the
+/// only pass over the payload's bookkeeping.
+fn sparse(path: &std::path::Path, total: u64, declared_last: u64) {
+    use std::io::{Seek, SeekFrom, Write};
+
+    const FRAMES: u32 = 2;
+    let descriptors = HEADER_LEN;
+    let table_end = descriptors + (FRAMES as usize + 1) * INDEX_LEN;
+    let first_end = table_end + 8;
+
+    let mut file = std::fs::File::create(path).expect("create");
+    file.set_len(total).expect("sparse length");
+    let mut head = vec![0u8; table_end];
+    head[..4].copy_from_slice(&MAGIC_N);
+    put(&mut head, 0x04, (total - 8) as u32);
+    put(&mut head, 0x08, FRAMES);
+    put(&mut head, 0x0C, 0x100);
+    put(&mut head, 0x10, FRAMES);
+    put(&mut head, 0x14, 64);
+    put(&mut head, 0x18, 48);
+    put(&mut head, 0x1C, 30);
+    put(&mut head, 0x20, 1);
+    put(&mut head, 0x24, 0x0004_0012);
+    put(&mut head, 0x28, 0);
+    put(&mut head, descriptors, table_end as u32 | 1);
+    put(&mut head, descriptors + 4, first_end as u32);
+    put(&mut head, descriptors + 8, declared_last as u32);
+    file.write_all(&head).expect("header");
+    file.seek(SeekFrom::Start(table_end as u64)).expect("seek");
+    file.write_all(b"vid0fact").expect("frame");
+    file.flush().expect("flush");
+}
+
+#[test]
+fn a_sparse_payload_larger_than_400_mib_parses_and_reads_one_frame() {
+    const TOTAL: u64 = 600 << 20;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("large.bk2");
+    sparse(&path, TOTAL, TOTAL);
+
+    let file = std::fs::File::open(&path).expect("open");
+    let mut source = lforge_binary::Source::from_file(file).expect("source");
+    assert_eq!(PayloadSource::len(&source), TOTAL);
+    let index = Index::parse(&mut source, &Limits::addressable()).expect("parses");
+    assert_eq!(index.frame_count(), 2);
+    assert_eq!(index.len(), TOTAL);
+
+    // Only the first frame's eight bytes are read.
+    let extent = index.extent(0).expect("extent");
+    assert_eq!(extent.len, 8);
+    assert!(extent.independent);
+    let mut packet = vec![0u8; extent.len as usize];
+    source
+        .read_exact_at(extent.start, &mut packet)
+        .expect("frame read");
+    let layout = index.frame_layout(extent, &packet).expect("layout");
+    assert_eq!(&packet[layout.video], b"vid0fact");
+
+    // A caller budget below the payload length is refused explicitly.
+    let small = Limits {
+        max_len: 400 << 20,
+        ..Limits::default()
+    };
+    assert!(Index::parse(&mut source, &small).is_err());
+}
+
+#[test]
+fn a_source_shorter_than_its_last_entry_is_refused() {
+    const TOTAL: u64 = 64 << 20;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("truncated.bk2");
+    // The last entry claims the full length while the file stops short.
+    sparse(&path, TOTAL - 4096, TOTAL);
+    let file = std::fs::File::open(&path).expect("open");
+    let mut source = lforge_binary::Source::from_file(file).expect("source");
+    let error = Index::parse(&mut source, &Limits::default());
+    assert!(error.is_err(), "a truncated payload parsed");
+}
+
+#[test]
+fn a_read_past_the_payload_is_an_error_not_a_short_read() {
+    let payload = payload();
+    let mut source: &[u8] = &payload;
+    assert!(source.read_exact_at(0, &mut [0u8; 4]).is_ok());
+    assert!(
+        source
+            .read_exact_at(payload.len() as u64 - 2, &mut [0u8; 4])
+            .is_err()
+    );
+    assert!(source.read_exact_at(u64::MAX, &mut [0u8; 4]).is_err());
+}

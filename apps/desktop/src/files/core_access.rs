@@ -248,6 +248,55 @@ impl CoreAccess {
         limit: u64,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<Vec<u8>, SaveError> {
+        let (archive, entry) = self.resolve(root_file, resource, cancel)?;
+        let mut bytes = Vec::new();
+        archive
+            .write_entry(&entry, &mut bytes, limit, cancel)
+            .map_err(SaveError::Archive)?;
+        Ok(bytes)
+    }
+
+    /// Streams the entry `resource` names into an anonymous temporary file and
+    /// returns it as a seekable source.
+    ///
+    /// The copy runs in bounded steps, so memory does not grow with the movie
+    /// and a cancelled copy stops where it is. The file is anonymous: closing
+    /// it removes it, and nothing is written inside the installation. Its
+    /// length is the payload's own, which the container's 32-bit offsets and
+    /// the free space on the temporary volume bound; either limit surfaces as
+    /// an error rather than a truncated movie.
+    pub fn spool(
+        &self,
+        root_file: &Path,
+        resource: &ResourcePath,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<lforge_binary::Source, SaveError> {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let (archive, entry) = self.resolve(root_file, resource, cancel)?;
+        let mut file = tempfile::tempfile()
+            .map_err(|err| SaveError::Archive(format!("cannot create a temporary file: {err}")))?;
+        {
+            let mut out = std::io::BufWriter::new(&mut file);
+            archive
+                .write_entry(&entry, &mut out, u64::MAX, cancel)
+                .map_err(SaveError::Archive)?;
+            out.flush()
+                .map_err(|err| SaveError::Archive(format!("cannot finish the spool: {err}")))?;
+        }
+        file.seek(SeekFrom::Start(0))
+            .map_err(|err| SaveError::Archive(format!("cannot rewind the spool: {err}")))?;
+        lforge_binary::Source::from_file(file)
+            .map_err(|err| SaveError::Archive(format!("cannot open the spool: {err}")))
+    }
+
+    /// Resolves `resource` to the archive that holds it and the entry it names.
+    fn resolve(
+        &self,
+        root_file: &Path,
+        resource: &ResourcePath,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<(Arc<Archive>, ArchiveEntry), SaveError> {
         let (_, components) = split_canonical(&resource.identity())
             .ok_or_else(|| SaveError::Unresolved("the entry has no canonical path".to_string()))?;
         let mut components = components;
@@ -266,11 +315,7 @@ impl CoreAccess {
             archive = self.child(&archive, &entry, cancel)?;
         }
         let entry = one_entry(&archive, &tables, &entry_component)?;
-        let mut bytes = Vec::new();
-        archive
-            .write_entry(&entry, &mut bytes, limit, cancel)
-            .map_err(SaveError::Archive)?;
-        Ok(bytes)
+        Ok((archive, entry))
     }
 }
 

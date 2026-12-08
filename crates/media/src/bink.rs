@@ -6,20 +6,24 @@
 
 use std::fmt;
 
-use lforge_bink2::{AudioConfig, AudioDecoder, VideoConfig, VideoDecoder, VideoFrame};
-use lforge_rage9::kb2::{AudioTrack, Container, FrameParts, Limits};
+use lforge_bink2::{AudioConfig, AudioDecoder, AudioFrame, VideoConfig, VideoDecoder, VideoFrame};
+use lforge_rage9::kb2::{self, AudioTrack, Container, Index, Limits, PayloadSource};
 
 /// Where a seek starts decoding, in order to reach `target`.
 ///
 /// A frame that does not depend on the previous one can be decoded on its own,
 /// so the search walks back to the closest such frame and never past the first.
 pub fn seek_start(container: &Container<'_>, target: u32) -> u32 {
-    let target = target.min(container.frame_count().saturating_sub(1));
-    let mut index = target;
-    while index > 0 && !container.is_independent(index) {
-        index -= 1;
+    seek_start_at(container.index(), target)
+}
+
+fn seek_start_at(index: &Index, target: u32) -> u32 {
+    let target = target.min(index.frame_count().saturating_sub(1));
+    let mut frame = target;
+    while frame > 0 && !index.is_independent(frame) {
+        frame -= 1;
     }
-    index
+    frame
 }
 
 #[derive(Debug)]
@@ -88,28 +92,85 @@ impl Info {
     }
 }
 
+/// Where a movie's payload bytes are read from.
+///
+/// The container addresses arbitrary offsets while decoding and seeking, so the
+/// payload is a seekable source rather than a slice. A file keeps memory bounded
+/// by the index and one frame; memory is for callers that already hold the
+/// bytes.
+pub enum Payload {
+    /// Bytes already in memory.
+    Memory(Vec<u8>),
+    /// An owned, seekable file.
+    File(lforge_binary::Source),
+}
+
+impl Payload {
+    /// Copies a slice into an owned payload.
+    pub fn from_slice(bytes: &[u8]) -> Self {
+        Self::Memory(bytes.to_vec())
+    }
+
+    /// Takes over a file opened for reading and keeps it open for the movie's
+    /// lifetime.
+    pub fn from_file(file: std::fs::File) -> std::io::Result<Self> {
+        Ok(Self::File(lforge_binary::Source::from_file(file)?))
+    }
+
+    /// Payload length in bytes.
+    pub fn len(&self) -> u64 {
+        match self {
+            Self::Memory(bytes) => bytes.len() as u64,
+            Self::File(source) => lforge_binary::Source::len(source),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl PayloadSource for Payload {
+    fn len(&self) -> u64 {
+        Payload::len(self)
+    }
+
+    fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), kb2::Error> {
+        match self {
+            Self::Memory(bytes) => (&mut &bytes[..]).read_exact_at(offset, buf),
+            Self::File(source) => source.read_exact_at(offset, buf),
+        }
+    }
+}
+
 /// A decoding session over one payload.
-pub struct Movie<'a> {
-    container: Container<'a>,
+///
+/// Only the payload's index is held; each packet is read into one bounded
+/// buffer that is reused, so memory does not grow with the movie.
+pub struct Movie {
+    index: Index,
+    payload: Payload,
+    /// Bytes of the frame currently loaded, reused between frames.
+    packet: Vec<u8>,
     info: Info,
     video: VideoDecoder,
     audio: Vec<Option<AudioDecoder>>,
     /// Receives one audio frame at a time before it is appended to the caller's
     /// buffer.
-    audio_scratch: lforge_bink2::AudioFrame,
+    audio_scratch: AudioFrame,
     /// Index the decoder is positioned to produce next.
     next: u32,
     /// Threads the video decoder was opened with, reused when it is reset.
     threads: usize,
 }
 
-impl<'a> Movie<'a> {
-    /// Opens the container and the decoders named by its header.
+impl Movie {
+    /// Opens the payload and the decoders named by its header.
     ///
     /// An audio track whose decoder cannot open is kept as `None` so the video
     /// still plays; [`Movie::audio_unavailable`] reports which ones.
-    pub fn open(bytes: &'a [u8], limits: &Limits) -> Result<Self, Error> {
-        Self::open_with_threads(bytes, limits, 1)
+    pub fn open(payload: Payload, limits: &Limits) -> Result<Self, Error> {
+        Self::open_with_threads(payload, limits, 1)
     }
 
     /// Opens the movie with an explicit limit on decoder threads.
@@ -117,12 +178,12 @@ impl<'a> Movie<'a> {
     /// The Bink decoder is asked for `threads` and uses what it supports; one
     /// keeps decoding on the calling thread.
     pub fn open_with_threads(
-        bytes: &'a [u8],
+        mut payload: Payload,
         limits: &Limits,
         threads: usize,
     ) -> Result<Self, Error> {
-        let container = Container::parse(bytes, limits)?;
-        let header = container.header();
+        let index = Index::parse(&mut payload, limits)?;
+        let header = *index.header();
         let video = VideoDecoder::open(&VideoConfig {
             width: header.width,
             height: header.height,
@@ -130,8 +191,8 @@ impl<'a> Movie<'a> {
             extradata: header.extradata,
             threads,
         })?;
-        let mut audio = Vec::with_capacity(container.audio_tracks().len());
-        for track in container.audio_tracks() {
+        let mut audio = Vec::with_capacity(index.audio_tracks().len());
+        for track in index.audio_tracks() {
             let opened = AudioDecoder::open(&AudioConfig {
                 dct: track.dct,
                 sample_rate: u32::from(track.rate),
@@ -146,14 +207,16 @@ impl<'a> Movie<'a> {
             height: header.height,
             frame_count: header.frame_count,
             rate: header.rate(),
-            tracks: container.audio_tracks().to_vec(),
+            tracks: index.audio_tracks().to_vec(),
         };
         Ok(Self {
-            container,
+            index,
+            payload,
+            packet: Vec::new(),
             info,
             video,
             audio,
-            audio_scratch: lforge_bink2::AudioFrame::default(),
+            audio_scratch: AudioFrame::default(),
             next: 0,
             threads,
         })
@@ -163,9 +226,19 @@ impl<'a> Movie<'a> {
         &self.info
     }
 
-    /// Packets of one frame, without decoding.
-    pub fn frame(&self, index: u32) -> Result<FrameParts<'a>, Error> {
-        Ok(self.container.frame(index)?)
+    /// The validated container header.
+    pub fn header(&self) -> &kb2::Header {
+        self.index.header()
+    }
+
+    /// Payload length in bytes.
+    pub fn payload_len(&self) -> u64 {
+        self.payload.len()
+    }
+
+    /// Capacity of the reused packet buffer, for memory diagnostics.
+    pub fn packet_capacity(&self) -> usize {
+        self.packet.capacity()
     }
 
     /// Audio indices whose decoder failed to open.
@@ -182,14 +255,39 @@ impl<'a> Movie<'a> {
         self.next
     }
 
+    /// Reads the bytes of one frame into the packet buffer and splits them.
+    fn load(&mut self, index: u32) -> Result<kb2::FrameLayout, Error> {
+        let extent = self.index.extent(index)?;
+        let len = usize::try_from(extent.len).map_err(|_| {
+            Error::Container(kb2::Error::Invalid(
+                "the frame is larger than this platform can address".to_string(),
+            ))
+        })?;
+        if len > self.packet.len() {
+            self.packet
+                .try_reserve_exact(len - self.packet.len())
+                .map_err(|err| {
+                    Error::Container(kb2::Error::Invalid(format!(
+                        "not enough memory for the {len} byte frame: {err}"
+                    )))
+                })?;
+        }
+        self.packet.resize(len, 0);
+        self.payload.read_exact_at(extent.start, &mut self.packet)?;
+        Ok(self.index.frame_layout(extent, &self.packet)?)
+    }
+
     /// Decodes frame `next` into `out`. The caller must advance in order; use
     /// [`Movie::seek`] to jump.
     pub fn decode_next(&mut self, out: &mut VideoFrame) -> Result<u32, Error> {
         let index = self.next;
-        let parts = self.frame(index)?;
-        self.video.send(parts.video, parts.independent)?;
-        if !self.video.receive(out)? {
-            return Err(Error::NoFrame(index));
+        let layout = self.load(index)?;
+        {
+            let Self { packet, video, .. } = self;
+            video.send(&packet[layout.video.clone()], layout.independent)?;
+            if !video.receive(out)? {
+                return Err(Error::NoFrame(index));
+            }
         }
         self.next = index.saturating_add(1);
         Ok(index)
@@ -208,19 +306,20 @@ impl<'a> Movie<'a> {
         if target == self.next {
             return Ok(target);
         }
-        let start = seek_start(&self.container, target);
+        let start = seek_start_at(&self.index, target);
         self.reset_video()?;
         for index in start..target {
-            let parts = self.frame(index)?;
-            self.video.send(parts.video, parts.independent)?;
-            let _ = self.video.receive(scratch)?;
+            let layout = self.load(index)?;
+            let Self { packet, video, .. } = self;
+            video.send(&packet[layout.video.clone()], layout.independent)?;
+            let _ = video.receive(scratch)?;
         }
         self.next = target;
         Ok(target)
     }
 
     fn reset_video(&mut self) -> Result<(), Error> {
-        let header = *self.container.header();
+        let header = *self.index.header();
         self.video = VideoDecoder::open(&VideoConfig {
             width: header.width,
             height: header.height,
@@ -242,40 +341,26 @@ impl<'a> Movie<'a> {
         &mut self,
         track: usize,
         index: u32,
-        out: &mut lforge_bink2::AudioFrame,
+        out: &mut AudioFrame,
     ) -> Result<usize, Error> {
         out.samples = 0;
         out.data.clear();
-        let parts = self.frame(index)?;
-        let record = parts.audio.get(track).copied().unwrap_or(&[]);
-        if record.is_empty() {
+        let layout = self.load(index)?;
+        let Some(record) = layout
+            .audio
+            .get(track)
+            .filter(|range| !range.is_empty())
+            .cloned()
+        else {
             return Ok(0);
-        }
-        // Anything the previous record left behind belongs to this track's
-        // stream, so it is handed over before the next record is sent.
-        self.drain_audio(track, out)?;
-        let Self { audio, .. } = self;
-        let decoder = audio
-            .get_mut(track)
-            .and_then(Option::as_mut)
-            .ok_or(Error::NoSuchTrack(track))?;
-        decoder.send(record)?;
-        self.drain_audio(track, out)?;
-        Ok(out.samples)
-    }
-
-    /// Moves every decoded frame the track still holds into `out`.
-    fn drain_audio(
-        &mut self,
-        track: usize,
-        out: &mut lforge_bink2::AudioFrame,
-    ) -> Result<(), Error> {
+        };
         let channels = self
             .info
             .tracks
             .get(track)
             .map_or(0, |track| usize::from(track.channels));
         let Self {
+            packet,
             audio,
             audio_scratch,
             ..
@@ -284,12 +369,12 @@ impl<'a> Movie<'a> {
             .get_mut(track)
             .and_then(Option::as_mut)
             .ok_or(Error::NoSuchTrack(track))?;
-        while decoder.receive(audio_scratch)? {
-            out.samples += audio_scratch.samples;
-            out.channels = channels;
-            out.data.extend_from_slice(&audio_scratch.data);
-        }
-        Ok(())
+        // Anything the previous record left behind belongs to this track's
+        // stream, so it is handed over before the next record is sent.
+        drain_audio(decoder, audio_scratch, channels, out)?;
+        decoder.send(&packet[record])?;
+        drain_audio(decoder, audio_scratch, channels, out)?;
+        Ok(out.samples)
     }
 
     /// The sample count the container claims for one record, which the decoder
@@ -300,6 +385,21 @@ impl<'a> Movie<'a> {
         let channels = self.info.tracks.get(track)?.channels;
         Some(decoded / u32::from(channels))
     }
+}
+
+/// Moves every decoded frame the track still holds into `out`.
+fn drain_audio(
+    decoder: &mut AudioDecoder,
+    scratch: &mut AudioFrame,
+    channels: usize,
+    out: &mut AudioFrame,
+) -> Result<(), Error> {
+    while decoder.receive(scratch)? {
+        out.samples += scratch.samples;
+        out.channels = channels;
+        out.data.extend_from_slice(&scratch.data);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -341,5 +441,34 @@ mod tests {
         let payload = payload();
         let container = Container::parse(&payload, &Limits::default()).expect("parses");
         assert_eq!(seek_start(&container, 99), 0);
+    }
+
+    #[test]
+    fn a_file_payload_reads_the_same_bytes_as_a_slice() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let bytes = payload();
+        let mut file = tempfile::tempfile().expect("tempfile");
+        file.write_all(&bytes).expect("write");
+        file.flush().expect("flush");
+        file.seek(SeekFrom::Start(0)).expect("rewind");
+        let mut from_file = Payload::from_file(file).expect("payload");
+        let mut from_memory = Payload::from_slice(&bytes);
+        assert_eq!(Payload::len(&from_file), bytes.len() as u64);
+        assert_eq!(Payload::len(&from_memory), bytes.len() as u64);
+
+        let mut file_bytes = [0u8; 24];
+        let mut memory_bytes = [0u8; 24];
+        from_file.read_exact_at(4, &mut file_bytes).expect("read");
+        from_memory
+            .read_exact_at(4, &mut memory_bytes)
+            .expect("read");
+        assert_eq!(file_bytes, memory_bytes);
+        // A read past the end fails instead of returning a short read.
+        assert!(
+            from_file
+                .read_exact_at(bytes.len() as u64 - 2, &mut [0u8; 8])
+                .is_err()
+        );
     }
 }

@@ -16,7 +16,9 @@ mod tests;
 
 mod container;
 
-pub use container::{AudioTrack, Container, FrameParts, Header};
+pub use container::{
+    AudioTrack, Container, FrameExtent, FrameLayout, FrameParts, Header, Index, PayloadSource,
+};
 
 use std::fmt;
 
@@ -162,6 +164,22 @@ impl Default for Limits {
             max_frames: 4 << 20,
             max_tracks: 64,
             max_kept: 16,
+        }
+    }
+}
+
+impl Limits {
+    /// Limits for a payload read through a seekable source, one frame at a
+    /// time.
+    ///
+    /// The frame offsets are `u32`, so a payload longer than that cannot be
+    /// described and is the only length bound the format imposes. Memory is
+    /// bounded by the index (four bytes per frame) and one frame's bytes; the
+    /// payload itself costs whatever storage the caller reads it from.
+    pub fn addressable() -> Self {
+        Self {
+            max_len: u64::from(u32::MAX),
+            ..Self::default()
         }
     }
 }
