@@ -473,6 +473,29 @@ mod tests {
     }
 
     #[test]
+    fn an_odd_target_produces_exactly_its_byte_budget() {
+        let pool = Converter::start(Config {
+            workers: 1,
+            frames: 1,
+            queue: 1,
+            target: Some((3, 3)),
+        });
+        pool.submit(0, 0, Duration::ZERO, frame(180), Duration::ZERO)
+            .expect("queued");
+        let converted = wait_for(&pool, 1).pop().expect("converted");
+        assert_eq!((converted.width, converted.height), (3, 3));
+        // One BGRA pixel is four bytes, so the result is bounded by the target
+        // and never by the source.
+        assert_eq!(converted.pixels.len(), 3 * 3 * 4);
+        assert!(
+            converted
+                .pixels
+                .chunks(4)
+                .all(|pixel| pixel.len() == 4 && pixel[3] == 255)
+        );
+    }
+
+    #[test]
     fn workers_scale_with_the_output_and_leave_cores_free() {
         assert_eq!(workers_for(None, (32, 32)), 1);
         assert!(workers_for(None, (3840, 2160)) >= 1);
