@@ -147,14 +147,20 @@ fn repeated_spools_close_their_temporary_files() {
     let cancel = AtomicBool::new(false);
     // One warm-up spool opens whatever the first one needs.
     drop(core.spool(&path, &resource, &cancel).unwrap());
-    let before = handles();
-    for _ in 0..200 {
-        let source = core.spool(&path, &resource, &cancel).unwrap();
-        assert_eq!(source.len(), bytes.len() as u64);
+    // Other tests in this process open files at the same time, so the growth is
+    // measured several times: a leak grows by the whole batch every round, and
+    // the least noisy round shows whether it did.
+    let mut least = u32::MAX;
+    for _ in 0..5 {
+        let before = handles();
+        for _ in 0..100 {
+            let source = core.spool(&path, &resource, &cancel).unwrap();
+            assert_eq!(source.len(), bytes.len() as u64);
+        }
+        least = least.min(handles().saturating_sub(before));
     }
-    let after = handles();
     assert!(
-        after <= before + 32,
-        "200 spools must not hold 200 files open: {before} -> {after}"
+        least <= 32,
+        "100 spools must not leave 100 files open; the closest round grew by {least}"
     );
 }
