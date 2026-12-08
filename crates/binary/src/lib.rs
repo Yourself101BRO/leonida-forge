@@ -438,4 +438,85 @@ mod tests {
         let ascii: String = b"Te\x00\x7Fst ~".iter().map(|b| ascii_char(*b)).collect();
         assert_eq!(ascii, "Te..st ~");
     }
+
+    /// A file of `len` bytes where every byte holds its own offset modulo 251.
+    fn sample(len: usize) -> (tempfile::NamedTempFile, Source) {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        let bytes: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        file.write_all(&bytes).unwrap();
+        file.as_file().sync_all().unwrap();
+        let source = Source::open(file.path()).unwrap();
+        (file, source)
+    }
+
+    #[test]
+    fn a_source_reads_its_own_bytes_and_stops_at_the_end() {
+        let (_file, mut source) = sample(10);
+        assert_eq!(source.len(), 10);
+        assert!(!source.is_empty());
+        let mut head = [0u8; 4];
+        source.read_exact(&mut head).unwrap();
+        assert_eq!(head, [0, 1, 2, 3]);
+        // A short read is the end of the source, never invented bytes.
+        let mut rest = [0xFFu8; 16];
+        let read = source.read(&mut rest).unwrap();
+        assert_eq!(read, 6);
+        assert_eq!(&rest[..6], &[4, 5, 6, 7, 8, 9]);
+        assert_eq!(rest[6], 0xFF);
+        assert_eq!(source.read(&mut rest).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_seek_past_the_end_reads_nothing_and_can_come_back() {
+        let (_file, mut source) = sample(8);
+        source.seek(SeekFrom::Start(100)).unwrap();
+        assert_eq!(source.read(&mut [0u8; 4]).unwrap(), 0);
+        source.seek(SeekFrom::Start(2)).unwrap();
+        let mut bytes = [0u8; 2];
+        source.read_exact(&mut bytes).unwrap();
+        assert_eq!(bytes, [2, 3]);
+        // A relative seek backwards is bounded the same way.
+        assert_eq!(source.seek(SeekFrom::End(-8)).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_slice_is_bounded_by_its_source() {
+        let (_file, source) = sample(16);
+        assert!(source.slice(0, 17).is_err());
+        assert!(source.slice(17, 0).is_err());
+        assert!(source.slice(u64::MAX, 2).is_err());
+        let mut inside = source.slice(4, 4).unwrap();
+        assert_eq!(inside.len(), 4);
+        let mut bytes = [0u8; 4];
+        inside.read_exact(&mut bytes).unwrap();
+        assert_eq!(bytes, [4, 5, 6, 7]);
+        // A slice of a slice keeps counting from its own start.
+        let mut inner = inside.slice(2, 2).unwrap();
+        let mut bytes = [0u8; 2];
+        inner.read_exact(&mut bytes).unwrap();
+        assert_eq!(bytes, [6, 7]);
+    }
+
+    #[test]
+    fn clones_read_independently() {
+        let (_file, source) = sample(8);
+        let mut first = source.clone();
+        let mut second = source.clone();
+        assert_eq!(first.read(&mut [0u8; 3]).unwrap(), 3);
+        let mut bytes = [0u8; 3];
+        second.read_exact(&mut bytes).unwrap();
+        assert_eq!(bytes, [0, 1, 2]);
+        let mut next = [0u8; 1];
+        first.read_exact(&mut next).unwrap();
+        assert_eq!(next, [3]);
+    }
+
+    #[test]
+    fn an_empty_file_is_an_empty_source() {
+        let (file, source) = sample(0);
+        assert_eq!(source.len(), 0);
+        assert!(source.is_empty());
+        assert!(source.slice(0, 1).is_err());
+        let _ = file;
+    }
 }
