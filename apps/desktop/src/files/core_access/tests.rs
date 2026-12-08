@@ -17,6 +17,41 @@ fn payload(len: usize) -> Vec<u8> {
     (0..len).map(|index| (index % 251) as u8).collect()
 }
 
+/// A writer that accepts `at_most` bytes per call, as a full pipe does, and
+/// fails once `fail_after` bytes were accepted.
+struct Partial {
+    accepted: Vec<u8>,
+    at_most: usize,
+    fail_after: Option<(usize, std::io::ErrorKind)>,
+}
+
+impl Partial {
+    fn new(at_most: usize, fail_after: Option<(usize, std::io::ErrorKind)>) -> Self {
+        Self {
+            accepted: Vec::new(),
+            at_most,
+            fail_after,
+        }
+    }
+}
+
+impl std::io::Write for Partial {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if let Some((limit, kind)) = self.fail_after
+            && self.accepted.len() >= limit
+        {
+            return Err(std::io::Error::new(kind, "injected write failure"));
+        }
+        let room = self.at_most.max(1).min(buf.len());
+        self.accepted.extend_from_slice(&buf[..room]);
+        Ok(room)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Writes a one-entry native archive holding `bytes` and returns its path with
 /// the resource that names the entry, as the explorer has them.
 fn archive_with(dir: &Path, name: &str, bytes: &[u8]) -> (PathBuf, Arc<ResourcePath>) {
@@ -129,6 +164,90 @@ fn a_payload_cut_short_is_an_error_not_a_short_movie() {
     );
 }
 
+#[test]
+fn a_writer_that_takes_a_few_bytes_at_a_time_still_gets_every_byte() {
+    let temp = tempfile::tempdir().unwrap();
+    let bytes = payload(100_000);
+    let (path, resource) = archive_with(temp.path(), "movie.rpf", &bytes);
+    let core = CoreAccess::new(None);
+    let cancel = AtomicBool::new(false);
+    let (archive, entry) = core.resolve(&path, &resource, &cancel).unwrap();
+    // Seven bytes a call is what a full pipe does; the copy must keep going
+    // until the entry is complete rather than treat a short write as failure.
+    let mut writer = Partial::new(7, None);
+    let copied = spool_entry(&mut writer, &archive, &entry, &|_| {}, &cancel).unwrap();
+    assert_eq!(copied, bytes.len() as u64);
+    assert_eq!(writer.accepted, bytes);
+}
+
+#[test]
+fn a_write_error_stops_the_copy_and_is_reported() {
+    let temp = tempfile::tempdir().unwrap();
+    let bytes = payload(200_000);
+    let (path, resource) = archive_with(temp.path(), "movie.rpf", &bytes);
+    let core = CoreAccess::new(None);
+    let cancel = AtomicBool::new(false);
+    let (archive, entry) = core.resolve(&path, &resource, &cancel).unwrap();
+    for kind in [
+        std::io::ErrorKind::WriteZero,
+        std::io::ErrorKind::BrokenPipe,
+        std::io::ErrorKind::Other,
+    ] {
+        let mut writer = Partial::new(usize::MAX, Some((70_000, kind)));
+        let reason = spool_entry(&mut writer, &archive, &entry, &|_| {}, &cancel).unwrap_err();
+        let text = reason.to_string();
+        assert!(
+            text.contains("cannot write output"),
+            "a write failure must name the write, not the decode: {text}"
+        );
+        assert!(
+            writer.accepted.len() < bytes.len(),
+            "the copy must stop at the failure ({kind:?})"
+        );
+        assert!(writer.accepted.starts_with(&bytes[..writer.accepted.len()]));
+    }
+}
+
+#[test]
+fn a_cancel_stops_the_copy_within_one_step() {
+    let temp = tempfile::tempdir().unwrap();
+    let bytes = payload(4_000_000);
+    let (path, resource) = archive_with(temp.path(), "movie.rpf", &bytes);
+    let core = CoreAccess::new(None);
+    let flag = AtomicBool::new(false);
+    let (archive, entry) = core.resolve(&path, &resource, &flag).unwrap();
+    let mut writer = std::io::sink();
+    let cancelled_at = std::cell::Cell::new(None);
+    let started = std::time::Instant::now();
+    let reason = spool_entry(
+        &mut writer,
+        &archive,
+        &entry,
+        &|_| {
+            if cancelled_at.get().is_none() {
+                cancelled_at.set(Some(std::time::Instant::now()));
+                flag.store(true, Ordering::Relaxed);
+            }
+        },
+        &flag,
+    )
+    .unwrap_err();
+    let observed = cancelled_at
+        .get()
+        .expect("the copy reported progress before the cancel")
+        .elapsed();
+    assert!(
+        reason.to_string().contains("cancel"),
+        "the copy must report the cancel: {reason}"
+    );
+    // One 64 KiB read and one write, not the rest of a 4 MB entry.
+    assert!(
+        observed < std::time::Duration::from_millis(500),
+        "the copy took {observed:?} to notice the cancel"
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
 #[cfg(windows)]
 #[test]
 fn repeated_spools_close_their_temporary_files() {
@@ -162,5 +281,27 @@ fn repeated_spools_close_their_temporary_files() {
     assert!(
         least <= 32,
         "100 spools must not leave 100 files open; the closest round grew by {least}"
+    );
+
+    // A spool that fails must close its temporary file too.
+    let broken = temp.path().join("broken.rpf");
+    fs::write(&broken, native_rpf(&[spec(&bytes, 1)])).unwrap();
+    let len = fs::metadata(&broken).unwrap().len();
+    let file = fs::OpenOptions::new().write(true).open(&broken).unwrap();
+    file.set_len(len - 4_000).unwrap();
+    drop(file);
+    let entries = files::list(&broken).unwrap();
+    let resource = entries[0].resource.clone().expect("the entry has a path");
+    let mut least = u32::MAX;
+    for _ in 0..5 {
+        let before = handles();
+        for _ in 0..100 {
+            assert!(core.spool(&broken, &resource, &cancel).is_err());
+        }
+        least = least.min(handles().saturating_sub(before));
+    }
+    assert!(
+        least <= 32,
+        "100 failed spools must not leave 100 files open; the closest round grew by {least}"
     );
 }

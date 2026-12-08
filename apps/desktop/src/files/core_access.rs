@@ -312,13 +312,14 @@ impl CoreAccess {
     }
 }
 
-/// Copies `entry` into `file` and reports the bytes written after every step.
+/// Copies `entry` into `writer` and reports the bytes written after every step.
 ///
-/// The copy is the spool's own step: the file is rewound and handed to the
-/// container by [`CoreAccess::spool`]. Reporting the progress lets a caller
-/// observe how far the spool got and cancel it between two reads.
+/// The copy is the spool's own step: [`CoreAccess::spool`] passes the temporary
+/// file, rewinds it and hands it to the container. Reporting the progress lets a
+/// caller observe how far the spool got and cancel it between two reads, and
+/// taking any writer lets a test inject short writes and write failures.
 fn spool_entry(
-    file: &mut std::fs::File,
+    writer: &mut dyn std::io::Write,
     archive: &Archive,
     entry: &ArchiveEntry,
     progress: &dyn Fn(u64),
@@ -326,7 +327,7 @@ fn spool_entry(
 ) -> Result<u64, SaveError> {
     use std::io::Write;
 
-    let mut out = std::io::BufWriter::new(file);
+    let mut out = std::io::BufWriter::new(writer);
     let written = archive
         .write_entry_progress(entry, &mut out, u64::MAX, progress, cancel)
         .map_err(SaveError::Archive)?;
