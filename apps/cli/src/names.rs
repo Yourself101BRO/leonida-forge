@@ -20,8 +20,8 @@ use lforge_rage9::rpf::metadata::{Entry, Error as MetadataError};
 #[cfg(test)]
 use lforge_rage9::rpf::names::VariantKind;
 use lforge_rage9::rpf::names::{
-    Class, HashIndex, Key, Limits as StringLimits, Lut, Occurrence, Types, Variant,
-    candidate_variants, extract_strings_with_status, hash_variant,
+    Class, HashIndex, Key, Limits as StringLimits, Lut, NameContext, Occurrence, Types, Use,
+    Variant, candidate_variants, extract_strings_with_status, hash_variant,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1722,7 +1722,7 @@ fn audit_one(file: &str, lut: &Lut) -> LutAudit {
         entries: lut.entries().len(),
         strings: lut.strings().len(),
         duplicate_records: lut.duplicates(),
-        unnamed: lut.unnamed().len(),
+        unnamed: lut.unresolved_keys().len(),
         ..LutAudit::default()
     };
     // A version 5 record must reproduce its key as written: the format has no
@@ -1821,22 +1821,34 @@ fn audit_one(file: &str, lut: &Lut) -> LutAudit {
         }
     }
     audit.normalized_duplicates = spellings.values().map(|count| count - 1).sum();
-    audit.named_keys = named.len();
+    // A filename name and a key with any text are different measures: a table
+    // of identifiers has named keys only under the second reading.
+    audit.named_keys = lut.named_keys();
     audit.keys_with_text = lut.keys_with_text();
     audit.keys = lut.keys();
-    // A key is either named or unresolved; a file that states both contradicts
-    // itself, and the reader would apply the name while the audit's own key
-    // count called the key unexplained.
-    let named: BTreeSet<Key> = lut
-        .entries()
+    let named_roles: Vec<(Key, Option<NameContext>, Use)> = lut
+        .strings()
         .iter()
-        .map(|entry| entry.hash)
-        .chain(lut.strings().iter().map(|record| record.hash))
+        .map(|string| (string.hash, string.context, string.uses))
+        .chain(
+            lut.entries()
+                .iter()
+                .map(|entry| (entry.hash, entry.context, entry.uses)),
+        )
         .collect();
     audit.contradictions = lut
-        .unnamed()
+        .unresolved()
         .iter()
-        .filter(|key| named.contains(key))
+        .filter(|record| {
+            // A key may legitimately hold a name in one role and an unresolved
+            // association in another. It contradicts itself only when the same
+            // role is both resolved and unresolved in the same owner.
+            named_roles.iter().any(|(hash, context, uses)| {
+                *hash == record.hash
+                    && *context == record.context
+                    && !uses.intersection(record.uses).is_unknown()
+            })
+        })
         .count();
     audit.ambiguous_keys = by_key.values().filter(|names| names.len() > 1).count();
     for ((class, value), names) in by_key

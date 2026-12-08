@@ -55,9 +55,9 @@ fn the_sample_source_rebuilds_the_parsed_lut() {
     let lut = super::decode_source(Box::leak(bytes.into_boxed_slice()), 0).expect("decodes");
     assert_eq!(lut.namespace(), Class::Key32);
     assert_eq!(lut.strings().len(), 2);
-    assert_eq!(lut.unnamed().len(), 1);
+    assert_eq!(lut.unresolved().len(), 1);
     assert!(lut.is_stems());
-    assert!(lut.to_text().contains("# leonida-forge-lut: 7"));
+    assert!(lut.to_text().contains("# leonida-forge-lut: 8"));
 }
 
 #[test]

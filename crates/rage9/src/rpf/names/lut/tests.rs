@@ -155,7 +155,7 @@ fn the_key_count_is_named_plus_unnamed() {
     assert_eq!(table.keys() - table.keys_with_text(), 1);
     assert_eq!(table.named_keys(), 1);
     assert_eq!(table.strings().len(), 1);
-    assert_eq!(table.unnamed().len(), 1);
+    assert_eq!(table.unresolved().len(), 1);
 }
 
 #[test]
@@ -169,7 +169,7 @@ fn an_unnamed_key_round_trips_in_version_two() {
     )
     .unwrap();
     assert_eq!(table.entries().len(), 1);
-    assert_eq!(table.unnamed(), &[unnamed]);
+    assert_eq!(table.unresolved_keys(), vec![unnamed]);
     assert_eq!(table.keys(), 2);
     let text = table.to_text();
     assert!(
@@ -179,7 +179,7 @@ fn an_unnamed_key_round_trips_in_version_two() {
     assert!(text.contains("0x0000000000000001\n"), "{text}");
     assert!(!text.contains("0x0000000000000001\t"), "{text}");
     let parsed = lut(&text);
-    assert_eq!(parsed.unnamed(), &[unnamed]);
+    assert_eq!(parsed.unresolved_keys(), vec![unnamed]);
     assert_eq!(parsed.entries(), table.entries());
     assert_eq!(parsed.to_text(), text);
 }
@@ -193,7 +193,7 @@ fn a_key_that_has_a_name_is_not_written_twice() {
         [Key::Hash64(hash)],
     )
     .unwrap();
-    assert!(table.unnamed().is_empty());
+    assert!(table.unresolved().is_empty());
     assert!(table.to_text().starts_with("# leonida-forge-lut: 1\n"));
 }
 
@@ -212,7 +212,7 @@ fn version_one_files_stay_readable_and_are_written_unchanged() {
         "# leonida-forge-lut: 1\n# namespace: hash64\n\n0x{hash:016X}\tsynthetic/asset.bin\n"
     );
     let parsed = lut(&text);
-    assert!(parsed.unnamed().is_empty());
+    assert!(parsed.unresolved().is_empty());
     assert_eq!(parsed.to_text(), text);
 }
 
@@ -272,7 +272,7 @@ fn a_version_four_file_parses_and_rewrites_without_the_legacy_field() {
     let parsed = Lut::parse(text.as_bytes()).unwrap();
     assert_eq!(parsed.entries().len(), 1);
     assert_eq!(parsed.strings().len(), 1);
-    assert_eq!(parsed.unnamed().len(), 1);
+    assert_eq!(parsed.unresolved().len(), 1);
     let rewritten = parsed.to_text();
     assert!(
         rewritten.starts_with("# leonida-forge-lut: 3\n"),

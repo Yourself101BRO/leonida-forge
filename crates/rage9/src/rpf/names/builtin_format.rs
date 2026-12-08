@@ -57,7 +57,7 @@ use std::collections::HashMap;
 use std::fmt;
 
 use super::keys::{Class, Key};
-use super::lut::{Lut, LutEntry, LutString};
+use super::lut::{Lut, LutEntry, LutString, Unresolved};
 use super::table::{StringTable, TableEntry};
 use super::uses::Use;
 
@@ -219,11 +219,11 @@ pub(crate) fn encode(sources: &[(Class, &Lut)]) -> Vec<u8> {
         let strings_len =
             u32::try_from(records.len()).expect("record count fits a u32") - strings_start;
         let unnamed_start = u32::try_from(records.len()).expect("record count fits a u32");
-        for key in lut.unnamed() {
+        for record in lut.unresolved() {
             records.push(Record {
-                key: *key,
+                key: record.hash,
                 name: None,
-                uses: Use::UNKNOWN,
+                uses: record.uses,
                 verified: false,
                 string: false,
                 omitted: false,
@@ -454,15 +454,20 @@ pub(crate) fn decode_source(data: &'static [u8], file_index: usize) -> Result<Lu
             verified: record.flags & VERIFIED != 0,
         });
     }
-    let mut unnamed = Vec::with_capacity(source.unnamed_len as usize);
+    let mut unresolved = Vec::with_capacity(source.unnamed_len as usize);
     for number in source.unnamed_start..source.unnamed_start + source.unnamed_len {
-        unnamed.push(view.record(number)?.key);
+        let record = view.record(number)?;
+        unresolved.push(Unresolved {
+            hash: record.key,
+            uses: record.uses,
+            context: None,
+        });
     }
     Ok(Lut::from_parts(
         source.class,
         entries,
         strings,
-        unnamed,
+        unresolved,
         source.stems,
         source.duplicates as usize,
     ))

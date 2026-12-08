@@ -126,7 +126,7 @@ fn the_generated_table_matches_the_canonical_luts() {
             class.lut_file()
         );
         assert_eq!(rebuilt.duplicates(), lut.duplicates());
-        assert_eq!(rebuilt.unnamed(), lut.unnamed());
+        assert_eq!(rebuilt.unresolved(), lut.unresolved());
         assert_eq!(rebuilt.entries(), lut.entries());
         assert_eq!(rebuilt.strings(), lut.strings());
     }

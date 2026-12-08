@@ -33,9 +33,27 @@
 //!
 //! The fourth field is absent for a global mapping. A context is parsed by
 //! [`NameContext`] and is never inferred from a hash, a path or a discovery
-//! position. An unresolved key has no context.
+//! position. An unresolved key has no context in version 7.
 //!
-//! Versions 1 to 6 are still read. A version 1 to 4 name record is a file name;
+//! Version 8 states the role of every record, including a key no text
+//! resolves:
+//!
+//! ```text
+//! 0x…<TAB>levels/props/a<TAB>filename
+//! 0x…<TAB>Position<TAB>identifier<TAB>structure:0x12345678
+//! 0x…<TAB><TAB>text                     a role proved, no text resolved
+//! 0x…<TAB><TAB>filename<TAB>structure:0x12345678
+//! 0x…<TAB>Position<TAB>identifier
+//! 0x…<TAB><TAB>text                     beside the identifier above
+//! ```
+//!
+//! A key may carry a name in one role and an unresolved association in
+//! another; one association never hides the other. The roles column is the
+//! fixed-order comma list of `filename`, `identifier` and `text`, or `unknown`
+//! for evidence that establishes no role. `unknown` is readable but a
+//! native-only export must not write it.
+//!
+//! Versions 1 to 7 are still read. A version 1 to 4 name record is a file name;
 //! a version 5 record states no use and reads as `unknown`, which a lookup
 //! accepts only as a fallback.
 //!
@@ -85,6 +103,14 @@ pub const VERSION_USES: u32 = 6;
 /// A global mapping omits the fourth field. A context is a native owner, not
 /// evidence or confidence, and an unresolved key has none.
 pub const VERSION_CONTEXT: u32 = 7;
+/// The format version that states the role of every association, including a
+/// key no text resolves: `hash<TAB>text<TAB>roles[<TAB>context]`.
+///
+/// An empty text with a roles column is an unresolved association: the file
+/// states that this installation holds the key in that role and that no known
+/// text reproduces it. A key may hold a resolved and an unresolved role at the
+/// same time, in the same context or in different ones.
+pub const VERSION_ROLES: u32 = 8;
 
 const VERSION_MARKER: &str = "# leonida-forge-lut:";
 const NAMESPACE_MARKER: &str = "# namespace:";
@@ -115,8 +141,17 @@ const UNNAMED_KIND: &str = "unnamed";
 /// The placeholder text of an unnamed version 4 record.
 const NO_TEXT: &str = "*";
 
-/// A key and an optional text record, used while writing a stem table.
-type StemRecord<'a> = (Key, Option<(&'a str, Use, Option<NameContext>)>);
+/// A role the installation establishes for a key that no text resolves.
+///
+/// The role survives independently of any name: a key named in one role may
+/// still hold an unresolved association in another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Unresolved {
+    pub hash: Key,
+    pub uses: Use,
+    /// The native owner the role was proved in. `None` is global.
+    pub context: Option<NameContext>,
+}
 
 #[derive(Debug)]
 pub enum LutError {
@@ -187,8 +222,8 @@ pub struct Lut {
     entries: Vec<LutEntry>,
     /// Other matched text.
     strings: Vec<LutString>,
-    /// Keys with no text, in ascending order.
-    unnamed: Vec<Key>,
+    /// Roles proved for keys no text resolves, in canonical order.
+    unresolved: Vec<Unresolved>,
     /// Whether this is a version 5 or 6 file: every record is a stem the text
     /// itself reproduces, and the key set and extensions are not part of it.
     stems: bool,
@@ -219,12 +254,12 @@ impl Lut {
         let mut namespace = None;
         let mut entries = Vec::new();
         let mut strings: Vec<LutString> = Vec::new();
-        let mut unnamed = Vec::new();
+        let mut unresolved: Vec<Unresolved> = Vec::new();
         let mut named_seen = HashSet::new();
         let mut string_seen: HashSet<(Key, String, Option<NameContext>)> = HashSet::new();
         let mut string_at: HashMap<(Key, String, Option<NameContext>), usize> = HashMap::new();
         let mut role_at: HashMap<(Key, Option<NameContext>, &'static str), String> = HashMap::new();
-        let mut unnamed_seen = HashSet::new();
+        let mut unresolved_at: HashMap<(Key, Option<NameContext>), usize> = HashMap::new();
         let mut duplicates = 0;
         let mut stems = false;
         let mut lines = LineReader::new(reader);
@@ -250,13 +285,15 @@ impl Lut {
                         | VERSION_STEMS
                         | VERSION_USES
                         | VERSION_CONTEXT
+                        | VERSION_ROLES
                 ) {
                     return Err(invalid(
                         line_number,
                         &format!(
                             "unsupported format version {declared}; expected {VERSION}, \
                              {VERSION_UNNAMED}, {VERSION_STRINGS}, {VERSION_EVIDENCE}, \
-                             {VERSION_STEMS}, {VERSION_USES} or {VERSION_CONTEXT}"
+                             {VERSION_STEMS}, {VERSION_USES}, {VERSION_CONTEXT} or \
+                             {VERSION_ROLES}"
                         ),
                     ));
                 }
@@ -322,6 +359,12 @@ impl Lut {
                     "a version 7 record needs a hash, a text, a use and an optional context",
                 ));
             }
+            if declared_version == VERSION_ROLES && !(3..=4).contains(&fields.len()) {
+                return Err(invalid(
+                    line_number,
+                    "a version 8 record needs a hash, a text, roles and an optional context",
+                ));
+            }
             // A version 5 record may leave the text column empty. That is how a
             // key the table cannot name is written, and it reads as an unnamed
             // key, the same record version 2 writes without a tab.
@@ -332,19 +375,68 @@ impl Lut {
                 _ => fields,
             };
             match fields.as_slice() {
+                [hash, text_value, roles_field] if declared_version == VERSION_ROLES => {
+                    parse_record(
+                        hash,
+                        text_value,
+                        roles_field,
+                        None,
+                        false,
+                        true,
+                        namespace,
+                        line_number,
+                        &mut unresolved,
+                        &mut unresolved_at,
+                        &mut strings,
+                        &mut string_at,
+                        &mut string_seen,
+                        &mut role_at,
+                        &mut duplicates,
+                    )?;
+                }
+                [hash, text_value, roles_field, context_field]
+                    if declared_version == VERSION_ROLES =>
+                {
+                    let context =
+                        if context_field.is_empty() {
+                            None
+                        } else {
+                            Some(NameContext::parse(context_field).ok_or_else(|| {
+                                invalid(line_number, "the context is not canonical")
+                            })?)
+                        };
+                    parse_record(
+                        hash,
+                        text_value,
+                        roles_field,
+                        context,
+                        false,
+                        true,
+                        namespace,
+                        line_number,
+                        &mut unresolved,
+                        &mut unresolved_at,
+                        &mut strings,
+                        &mut string_at,
+                        &mut string_seen,
+                        &mut role_at,
+                        &mut duplicates,
+                    )?;
+                }
                 [hash, text_value, use_field]
                     if matches!(declared_version, VERSION_USES | VERSION_CONTEXT) =>
                 {
-                    parse_string_record(
+                    parse_record(
                         hash,
                         text_value,
                         use_field,
                         None,
+                        true,
                         false,
                         namespace,
                         line_number,
-                        &mut unnamed,
-                        &mut unnamed_seen,
+                        &mut unresolved,
+                        &mut unresolved_at,
                         &mut strings,
                         &mut string_at,
                         &mut string_seen,
@@ -363,16 +455,17 @@ impl Lut {
                                 invalid(line_number, "the context is not canonical")
                             })?)
                         };
-                    parse_string_record(
+                    parse_record(
                         hash,
                         text_value,
                         use_field,
                         context,
                         true,
+                        true,
                         namespace,
                         line_number,
-                        &mut unnamed,
-                        &mut unnamed_seen,
+                        &mut unresolved,
+                        &mut unresolved_at,
                         &mut strings,
                         &mut string_at,
                         &mut string_seen,
@@ -388,11 +481,16 @@ impl Lut {
                         ));
                     }
                     let hash = parse_hash(hash.trim(), namespace, line_number)?;
-                    if !unnamed_seen.insert(hash) {
+                    if unresolved_at.contains_key(&(hash, None)) {
                         duplicates += 1;
                         continue;
                     }
-                    unnamed.push(hash);
+                    unresolved_at.insert((hash, None), unresolved.len());
+                    unresolved.push(Unresolved {
+                        hash,
+                        uses: Use::UNKNOWN,
+                        context: None,
+                    });
                 }
                 [hash, name] => {
                     let hash = parse_hash(hash.trim(), namespace, line_number)?;
@@ -514,11 +612,16 @@ impl Lut {
                             strings.push(string);
                         }
                         UNNAMED_KIND if *value == NO_TEXT => {
-                            if !unnamed_seen.insert(hash) {
+                            if unresolved_at.contains_key(&(hash, None)) {
                                 duplicates += 1;
                                 continue;
                             }
-                            unnamed.push(hash);
+                            unresolved_at.insert((hash, None), unresolved.len());
+                            unresolved.push(Unresolved {
+                                hash,
+                                uses: Use::UNKNOWN,
+                                context: None,
+                            });
                         }
                         UNNAMED_KIND => {
                             return Err(invalid(
@@ -547,6 +650,7 @@ impl Lut {
                 | VERSION_STEMS
                 | VERSION_USES
                 | VERSION_CONTEXT
+                | VERSION_ROLES
         ) {
             return Err(invalid(0, "unsupported format version"));
         }
@@ -555,31 +659,48 @@ impl Lut {
             namespace,
             entries,
             strings,
-            unnamed,
+            unresolved,
             stems,
             duplicates,
             rejected: 0,
         };
         table.sort();
-        table.drop_named_keys_from_unnamed();
+        table.drop_covered_unresolved();
         Ok(table)
     }
 
-    /// A key that any record names is not also written as unresolved. A file
-    /// that states both contradicts itself, so the unresolved line goes.
-    fn drop_named_keys_from_unnamed(&mut self) {
-        if self.unnamed.is_empty() {
+    /// A role a resolved record already states is not also written as
+    /// unresolved. Only the covered roles go: a key named as an identifier may
+    /// still hold an unresolved text role, and dropping the whole record would
+    /// lose that evidence.
+    fn drop_covered_unresolved(&mut self) {
+        if self.unresolved.is_empty() {
             return;
         }
-        let named: HashSet<Key> = self
-            .entries
-            .iter()
-            .map(|entry| entry.hash)
-            .chain(self.strings.iter().map(|string| string.hash))
-            .collect();
-        let before = self.unnamed.len();
-        self.unnamed.retain(|key| !named.contains(key));
-        self.duplicates += before - self.unnamed.len();
+        let mut covered: HashMap<(Key, Option<NameContext>), u8> = HashMap::new();
+        for record in &self.strings {
+            let slot = covered.entry((record.hash, record.context)).or_default();
+            *slot |= record.uses.bits();
+        }
+        for entry in &self.entries {
+            let slot = covered.entry((entry.hash, entry.context)).or_default();
+            *slot |= entry.uses.bits();
+        }
+        let mut kept = Vec::with_capacity(self.unresolved.len());
+        for mut record in self.unresolved.drain(..) {
+            if let Some(cover) = covered.get(&(record.hash, record.context)) {
+                // `unknown` is the empty set, so every version 6 and 7
+                // unresolved key is covered by any name of the same key.
+                let remaining = record.uses.bits() & !cover;
+                record.uses = Use::from_bits(remaining).unwrap_or(Use::UNKNOWN);
+                if record.uses.is_unknown() {
+                    self.duplicates += 1;
+                    continue;
+                }
+            }
+            kept.push(record);
+        }
+        self.unresolved = kept;
     }
 
     fn sort(&mut self) {
@@ -597,7 +718,13 @@ impl Lut {
                 .then_with(|| a.context.cmp(&b.context))
                 .then_with(|| a.text.cmp(&b.text))
         });
-        self.unnamed.sort_by_key(|key| key.value());
+        self.unresolved.sort_by(|a, b| {
+            a.hash
+                .value()
+                .cmp(&b.hash.value())
+                .then_with(|| a.context.cmp(&b.context))
+                .then_with(|| a.uses.bits().cmp(&b.uses.bits()))
+        });
     }
 
     /// Builds a canonical LUT from filename mappings.
@@ -709,18 +836,23 @@ impl Lut {
             if named_keys.contains(&key) || !key_seen.insert(key) {
                 continue;
             }
-            keys.push(key);
+            keys.push(Unresolved {
+                hash: key,
+                uses: Use::UNKNOWN,
+                context: None,
+            });
         }
         let mut table = Self {
             namespace,
             entries,
             strings: string_records,
-            unnamed: keys,
+            unresolved: keys,
             stems: false,
             duplicates,
             rejected: 0,
         };
         table.sort();
+        table.drop_covered_unresolved();
         Ok(table)
     }
 
@@ -751,16 +883,15 @@ impl Lut {
         )
     }
 
-    /// A version 7 table. A record with a native context is kept separate from
+    /// A version 8 table. A record with a native context is kept separate from
     /// the same text and role in another context, and from the global record.
     pub fn stems_with_context(
         namespace: Class,
         mappings: impl IntoIterator<Item = (Key, String, Use, Option<NameContext>)>,
     ) -> Result<Self, LutError> {
         let mut records: Vec<LutString> = Vec::new();
-        let mut unnamed: Vec<Key> = Vec::new();
-        let mut unnamed_seen: HashSet<Key> = HashSet::new();
-        let mut named: HashSet<Key> = HashSet::new();
+        let mut unresolved: Vec<Unresolved> = Vec::new();
+        let mut unresolved_at: HashMap<(Key, Option<NameContext>), usize> = HashMap::new();
         let mut folded: BTreeMap<(Key, Vec<u8>, Option<NameContext>), usize> = BTreeMap::new();
         let mut role_at: BTreeMap<(Key, Option<NameContext>, &'static str), String> =
             BTreeMap::new();
@@ -778,14 +909,19 @@ impl Lut {
                 ));
             }
             if text.is_empty() {
-                if context.is_some() {
-                    rejected += 1;
-                    continue;
-                }
-                if unnamed_seen.insert(hash) {
-                    unnamed.push(hash);
-                } else {
-                    duplicates += 1;
+                match unresolved_at.get(&(hash, context)) {
+                    Some(&index) => {
+                        duplicates += 1;
+                        unresolved[index].uses = unresolved[index].uses.union(uses);
+                    }
+                    None => {
+                        unresolved_at.insert((hash, context), unresolved.len());
+                        unresolved.push(Unresolved {
+                            hash,
+                            uses,
+                            context,
+                        });
+                    }
                 }
                 continue;
             }
@@ -824,7 +960,6 @@ impl Lut {
                 role_at.insert((hash, context, role), text.clone());
             }
             folded.insert((hash, folded_text, context), records.len());
-            named.insert(hash);
             records.push(LutString {
                 verified: true,
                 hash,
@@ -833,27 +968,18 @@ impl Lut {
                 context,
             });
         }
-        // A key that a text names is not also unresolved. A table that grew a
-        // name for a key drops the empty record rather than keeping both.
-        let before = unnamed.len();
-        unnamed.retain(|key| !named.contains(key));
-        duplicates += before - unnamed.len();
-        records.sort_by(|a, b| {
-            a.hash
-                .value()
-                .cmp(&b.hash.value())
-                .then_with(|| a.text.cmp(&b.text))
-        });
-        unnamed.sort_by_key(|key| key.value());
-        Ok(Self {
+        let mut table = Self {
             namespace,
             entries: Vec::new(),
             strings: records,
-            unnamed,
+            unresolved,
             stems: true,
             duplicates,
             rejected,
-        })
+        };
+        table.sort();
+        table.drop_covered_unresolved();
+        Ok(table)
     }
 
     /// Rebuilds a table from records the built-in generator stored.
@@ -866,7 +992,7 @@ impl Lut {
         namespace: Class,
         entries: Vec<LutEntry>,
         strings: Vec<LutString>,
-        unnamed: Vec<Key>,
+        unresolved: Vec<Unresolved>,
         stems: bool,
         duplicates: usize,
     ) -> Self {
@@ -874,7 +1000,7 @@ impl Lut {
             namespace,
             entries,
             strings,
-            unnamed,
+            unresolved,
             stems,
             duplicates,
             rejected: 0,
@@ -897,9 +1023,22 @@ impl Lut {
         &self.strings
     }
 
-    /// Keys discovered without text, in ascending order.
-    pub fn unnamed(&self) -> &[Key] {
-        &self.unnamed
+    /// Roles proved for keys that no text resolves, in canonical order.
+    ///
+    /// A record here states that the installation holds the key in that role
+    /// and that no known text reproduces it. The same key may also appear in
+    /// [`Lut::strings`] under a different role.
+    pub fn unresolved(&self) -> &[Unresolved] {
+        &self.unresolved
+    }
+
+    /// The keys that hold at least one unresolved role, without repeats, in
+    /// ascending order.
+    pub fn unresolved_keys(&self) -> Vec<Key> {
+        let mut keys: Vec<Key> = self.unresolved.iter().map(|record| record.hash).collect();
+        keys.sort_by_key(|key| key.value());
+        keys.dedup();
+        keys
     }
 
     /// Whether this is a version 5 table, whose records are stems the text
@@ -924,18 +1063,29 @@ impl Lut {
 
     /// Every record, named or not.
     pub fn records(&self) -> usize {
-        self.entries.len() + self.strings.len() + self.unnamed.len()
+        self.entries.len() + self.strings.len() + self.unresolved.len()
     }
 
     pub fn verified_strings(&self) -> usize {
         self.strings.iter().filter(|string| string.verified).count()
     }
 
-    /// Distinct keys that have a filename name.
+    /// Distinct keys that have a filename role.
+    ///
+    /// A version 5 to 8 table holds every name in [`Lut::strings`] with its
+    /// role, so counting [`Lut::entries`] alone would report zero. The count of
+    /// distinct keys with any text, whatever the role, is
+    /// [`Lut::keys_with_text`].
     pub fn named_keys(&self) -> usize {
         self.entries
             .iter()
             .map(|entry| entry.hash)
+            .chain(
+                self.strings
+                    .iter()
+                    .filter(|string| string.uses.includes(Use::FILENAME))
+                    .map(|string| string.hash),
+            )
             .collect::<HashSet<_>>()
             .len()
     }
@@ -952,62 +1102,75 @@ impl Lut {
 
     /// Every key the LUT holds, named or not.
     pub fn keys(&self) -> usize {
-        self.keys_with_text() + self.unnamed.len()
+        let keys: HashSet<Key> = self
+            .entries
+            .iter()
+            .map(|entry| entry.hash)
+            .chain(self.strings.iter().map(|string| string.hash))
+            .chain(self.unresolved.iter().map(|record| record.hash))
+            .collect();
+        keys.len()
     }
 
     /// Canonical text: declarations, a blank line, then sorted records.
     ///
-    /// A table read from an older file is written as version 7, the format the
-    /// reader of this release expects; the older versions exist only so that a
-    /// file written before this release can still be read.
+    /// A stems table is written as version 8, which states the role of an
+    /// unresolved association instead of leaving the column empty. The older
+    /// versions exist only so that a file written before this release can still
+    /// be read; a table from a version 1 to 4 file keeps its older shape.
     pub fn to_text(&self) -> String {
         if self.stems {
             let mut text = format!(
-                "{VERSION_MARKER} {VERSION_CONTEXT}\n{NAMESPACE_MARKER} {}\n\n",
+                "{VERSION_MARKER} {VERSION_ROLES}\n{NAMESPACE_MARKER} {}\n\n",
                 self.namespace.namespace()
             );
-            // One line per key, in key order: the texts of that key, then, if
-            // the key has none, the trailing columns open.
-            let mut records: Vec<StemRecord<'_>> = self
+            // Named records and unresolved roles of one key are both written;
+            // an unresolved role a name already covers was dropped on read.
+            enum Row<'a> {
+                Named(&'a LutString),
+                Unresolved(&'a Unresolved),
+            }
+            let mut records: Vec<(Key, Option<NameContext>, u8, Row<'_>)> = self
                 .strings
                 .iter()
-                .map(|record| {
-                    (
-                        record.hash,
-                        Some((record.text.as_str(), record.uses, record.context)),
-                    )
+                .map(Row::Named)
+                .chain(self.unresolved.iter().map(Row::Unresolved))
+                .map(|row| {
+                    let (hash, context, rank) = match &row {
+                        Row::Named(record) => (record.hash, record.context, 0u8),
+                        Row::Unresolved(record) => (record.hash, record.context, 1u8),
+                    };
+                    (hash, context, rank, row)
                 })
-                .chain(self.unnamed.iter().map(|key| (*key, None)))
                 .collect();
             records.sort_by(|a, b| {
                 a.0.value()
                     .cmp(&b.0.value())
-                    .then_with(|| {
-                        a.1.as_ref()
-                            .map(|(_, _, context)| context)
-                            .cmp(&b.1.as_ref().map(|(_, _, context)| context))
-                    })
-                    .then_with(|| {
-                        a.1.map(|(text, _, _)| text)
-                            .cmp(&b.1.map(|(text, _, _)| text))
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.2.cmp(&b.2))
+                    .then_with(|| match (&a.3, &b.3) {
+                        (Row::Named(left), Row::Named(right)) => left.text.cmp(&right.text),
+                        (Row::Unresolved(left), Row::Unresolved(right)) => {
+                            left.uses.bits().cmp(&right.uses.bits())
+                        }
+                        _ => std::cmp::Ordering::Equal,
                     })
             });
-            for (hash, value) in records {
+            for (hash, context, _, row) in records {
                 text.push_str(&hash.canonical());
                 text.push('\t');
-                match value {
-                    Some((record, uses, context)) => {
-                        text.push_str(record);
-                        text.push('\t');
-                        text.push_str(&uses.to_field());
-                        if let Some(context) = context {
-                            text.push('\t');
-                            text.push_str(&context.to_string());
-                        }
+                let uses = match row {
+                    Row::Named(record) => {
+                        text.push_str(&record.text);
+                        record.uses
                     }
-                    None => {
-                        text.push('\t');
-                    }
+                    Row::Unresolved(record) => record.uses,
+                };
+                text.push('\t');
+                text.push_str(&uses.to_field());
+                if let Some(context) = context {
+                    text.push('\t');
+                    text.push_str(&context.to_string());
                 }
                 text.push('\n');
             }
@@ -1015,7 +1178,7 @@ impl Lut {
         }
         let version = if !self.strings.is_empty() {
             VERSION_STRINGS
-        } else if !self.unnamed.is_empty() {
+        } else if !self.unresolved.is_empty() {
             VERSION_UNNAMED
         } else {
             VERSION
@@ -1026,15 +1189,15 @@ impl Lut {
         );
         let mut entries = self.entries.iter().peekable();
         let mut strings = self.strings.iter().peekable();
-        let mut unnamed = self.unnamed.iter().peekable();
+        let mut unresolved = self.unresolved.iter().peekable();
         loop {
             let entry = entries.peek();
             let string = strings.peek();
-            let key = unnamed.peek();
+            let key = unresolved.peek();
             let next = [
                 entry.map(|entry| entry.hash.value()),
                 string.map(|string| string.hash.value()),
-                key.map(|key| key.value()),
+                key.map(|record| record.hash.value()),
             ]
             .into_iter()
             .flatten()
@@ -1056,10 +1219,10 @@ impl Lut {
                 text.push_str(STRING_KIND);
                 text.push('\n');
                 strings.next();
-            } else if let Some(key) = key.filter(|key| key.value() == value) {
-                text.push_str(&key.canonical());
+            } else if let Some(key) = key.filter(|record| record.hash.value() == value) {
+                text.push_str(&key.hash.canonical());
                 text.push('\n');
-                unnamed.next();
+                unresolved.next();
             } else {
                 break;
             }
@@ -1069,16 +1232,17 @@ impl Lut {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn parse_string_record(
+fn parse_record(
     hash: &str,
     text_value: &str,
     use_field: &str,
     context: Option<NameContext>,
+    allow_roleless_unresolved: bool,
     strict_context: bool,
     namespace: Class,
     line: usize,
-    unnamed: &mut Vec<Key>,
-    unnamed_seen: &mut HashSet<Key>,
+    unresolved: &mut Vec<Unresolved>,
+    unresolved_at: &mut HashMap<(Key, Option<NameContext>), usize>,
     strings: &mut Vec<LutString>,
     string_at: &mut HashMap<(Key, String, Option<NameContext>), usize>,
     string_seen: &mut HashSet<(Key, String, Option<NameContext>)>,
@@ -1087,17 +1251,49 @@ fn parse_string_record(
 ) -> Result<(), LutError> {
     let hash = parse_hash(hash.trim(), namespace, line)?;
     if text_value.is_empty() {
-        if !use_field.is_empty() || context.is_some() {
-            return Err(invalid(
-                line,
-                "a record without a text cannot state a use or a context",
-            ));
-        }
-        if !unnamed_seen.insert(hash) {
-            *duplicates += 1;
+        if allow_roleless_unresolved {
+            if !use_field.is_empty() || context.is_some() {
+                return Err(invalid(
+                    line,
+                    "a version 6 or 7 record without a text cannot state a use or a context",
+                ));
+            }
+            match unresolved_at.get(&(hash, None)) {
+                Some(&index) => {
+                    *duplicates += 1;
+                    unresolved[index].uses = Use::UNKNOWN;
+                }
+                None => {
+                    unresolved_at.insert((hash, None), unresolved.len());
+                    unresolved.push(Unresolved {
+                        hash,
+                        uses: Use::UNKNOWN,
+                        context: None,
+                    });
+                }
+            }
             return Ok(());
         }
-        unnamed.push(hash);
+        let uses = Use::parse(use_field).ok_or_else(|| {
+            invalid(
+                line,
+                "an unresolved association needs a roles column of filename, identifier, text, unknown or a list",
+            )
+        })?;
+        match unresolved_at.get(&(hash, context)) {
+            Some(&index) => {
+                *duplicates += 1;
+                unresolved[index].uses = unresolved[index].uses.union(uses);
+            }
+            None => {
+                unresolved_at.insert((hash, context), unresolved.len());
+                unresolved.push(Unresolved {
+                    hash,
+                    uses,
+                    context,
+                });
+            }
+        }
         return Ok(());
     }
     let text = checked_name(text_value)

@@ -5,7 +5,7 @@ use crate::rpf::names::table::normalized_for;
 use crate::rpf::names::{Class, Key, Use, hash64, joaat};
 
 fn declarations(namespace: &str) -> String {
-    format!("# leonida-forge-lut: 7\n# namespace: {namespace}\n\n")
+    format!("# leonida-forge-lut: 8\n# namespace: {namespace}\n\n")
 }
 
 fn parse_namespace(text: &str) -> Lut {
@@ -179,7 +179,7 @@ fn crlf_lines_are_accepted() {
     assert_eq!(
         table.to_text(),
         format!(
-            "{}# leonida-forge-lut: 7\n# namespace: hash64\n\n{key}\tlevels/props/a\tfilename\n",
+            "{}# leonida-forge-lut: 8\n# namespace: hash64\n\n{key}\tlevels/props/a\tfilename\n",
             ""
         )
     );
@@ -212,7 +212,7 @@ fn a_text_that_does_not_reproduce_its_key_is_not_written() {
     )
     .unwrap();
     assert!(table.strings().is_empty());
-    assert!(table.unnamed().is_empty());
+    assert!(table.unresolved().is_empty());
     assert_eq!(table.records(), 0);
 }
 
@@ -271,7 +271,7 @@ fn a_key_the_file_calls_both_named_and_unresolved_is_written_once() {
     );
     let table = parse_namespace(&text);
     assert_eq!(table.keys(), 1, "a key is named or unresolved, never both");
-    assert!(table.unnamed().is_empty());
+    assert!(table.unresolved().is_empty());
     assert_eq!(table.duplicates(), 1);
     assert_eq!(table.to_text().matches(&key).count(), 1);
 }

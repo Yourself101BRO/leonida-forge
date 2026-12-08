@@ -26,7 +26,7 @@ fn version_seven_keeps_a_context_separate_from_global() {
         ]
     );
     let rewritten = lut.to_text();
-    assert!(rewritten.contains("# leonida-forge-lut: 7"));
+    assert!(rewritten.contains("# leonida-forge-lut: 8"));
     assert!(rewritten.contains("enumeration:0x12345678"));
     assert_eq!(
         Lut::parse(rewritten.as_bytes())
@@ -100,7 +100,10 @@ fn an_unresolved_key_has_no_context() {
         key32(value)
     );
     let lut = Lut::parse(text.as_bytes()).expect("unnamed");
-    assert_eq!(lut.unnamed(), &[crate::rpf::names::Key::Key32(value)]);
+    assert_eq!(
+        lut.unresolved_keys(),
+        vec![crate::rpf::names::Key::Key32(value)]
+    );
     assert_eq!(lut.to_text().matches('\t').count(), 2);
 }
 
@@ -113,5 +116,5 @@ fn version_six_still_reads_without_a_context() {
     );
     let lut = Lut::parse(text.as_bytes()).expect("v6");
     assert_eq!(lut.strings()[0].context, None);
-    assert!(lut.to_text().starts_with("# leonida-forge-lut: 7"));
+    assert!(lut.to_text().starts_with("# leonida-forge-lut: 8"));
 }
