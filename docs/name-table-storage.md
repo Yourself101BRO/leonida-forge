@@ -73,21 +73,40 @@ and delegate to the same readers. `NameIndex` keeps its `u32` text offsets and
 lengths; a component that cannot be represented is rejected explicitly rather
 than wrapped.
 
-## Native contexts
+## Native contexts and roles
 
-Version 7 LUT records may carry a fourth field, `structure:0x12345678` or
-`enumeration:0x87654321`. The value is eight uppercase hexadecimal digits
-(lowercase is accepted and written back uppercase). An absent fourth field is
-the global scope; an unresolved key has no context.
+A LUT record is `HASH<TAB>TEXT<TAB>ROLES[<TAB>CONTEXT]`. `ROLES` is the
+comma-separated, fixed-order subset of `filename`, `identifier` and `text`, or
+`unknown` for evidence that establishes no role. An empty `TEXT` with a
+`ROLES` column is an unresolved association: the installation holds the key in
+that role and no known text reproduces it. A key may hold a name in one role
+and an unresolved association in another; the reader never drops one because
+the other exists. Only a role a stored position proves may appear, and a name
+in one role never resolves another role.
 
-A context is the metadata identifier hash of the owning structure or
-enumeration, not a row, path or discovery position. The parser refuses a prefix
-it does not know, a short or long value, or a context on a record with no text.
-The table keys `(hash, context)` and a lookup with `None` never selects a
-scoped record. `NameIndex`, `Catalog` and the archive resolver keep the same
-separation; a known context is tried before the global record. The generated
-binary artifact remains version 1 and carries no context, because the
-production tables are global; a v7 text table loaded locally keeps its contexts.
+Version 7 records carried a third `use` column and an optional fourth context,
+but an unresolved record stated neither. Version 8 states the role of every
+association, including an unresolved one. A native-only export MUST NOT write
+`unknown`; the reader accepts it so a future external-only table stays honest
+instead of inventing a role.
+
+The context field is `structure:0x12345678` or `enumeration:0x87654321`, eight
+uppercase hexadecimal digits (lowercase is accepted and written back uppercase).
+It is the metadata identifier hash of the owning structure or enumeration, not a
+row, path or discovery position. An absent field is the global scope. Version 8
+allows the field on an unresolved association; version 7 refused it. The parser
+refuses a prefix it does not know or a short or long value. The table keys
+`(hash, role, context)` and a lookup with `None` never selects a scoped record.
+`NameIndex`, `Catalog` and the archive resolver keep the same separation; a
+known context is tried before the global record. The generated binary artifact
+remains version 1 and carries no context, because the production tables are
+global; a version 7 or 8 text table loaded locally keeps its contexts and its
+unresolved roles.
+
+Records are sorted by unsigned key value, then global before scoped, then text,
+then role bits. Exact duplicates merge their role sets. A native-only export
+writes one record per `(key, text, context)` and one unresolved record per
+`(key, context)`.
 
 ## Generation and invalidation
 
