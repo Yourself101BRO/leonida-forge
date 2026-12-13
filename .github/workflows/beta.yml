@@ -66,6 +66,7 @@ jobs:
           update: false
           install: >-
             mingw-w64-ucrt-x86_64-gcc
+            diffutils
             make
             nasm
 
