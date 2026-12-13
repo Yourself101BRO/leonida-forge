@@ -10,6 +10,10 @@ target.
 - `leonida-forge-world-viewer.exe`: standalone World Viewer, opened from the
   desktop **Tools > World Viewer** menu.
 - `lforge.exe`: command-line interface.
+- `avcodec-63.dll`, `avfilter-12.dll`, `avutil-61.dll`: Bink video and audio
+  decoder libraries the desktop app uses for BK2 playback.
+- `librempeg-<commit>-source.tar.gz`: complete corresponding source of those
+  libraries, at the commit the package was built from.
 - `LICENSE.md`: GNU General Public License v3.0 or later.
 - `THIRD-PARTY-NOTICES.md`: bundled components and their licenses.
 
@@ -60,6 +64,17 @@ metadata signature.
 
 The CLI takes the same executable with `--exe`.
 
+## BK2 playback
+
+The desktop app plays the game's BK2 movies (KB2n and KB2j) with their Bink
+sound. Double-click a movie in the explorer or use the search to find one. The
+window has play, pause, stop, restart and a seek bar; a movie with more than
+one sound track offers a track selector, and it has mute, volume and
+fullscreen controls. Space plays or pauses, and Escape leaves fullscreen.
+Seeking lands on an exact sample, and the picture is scaled to the window. The
+movie is read into a temporary file, so playback never writes to the
+installation.
+
 ## Features
 
 - Browse folders, ZIP archives and RPF9 archives as one tree, including
@@ -78,6 +93,8 @@ The CLI takes the same executable with `--exe`.
 - List, search and extract entries of authenticated native rows with
   `lforge archive ls`, `search` and `extract`, and audit the LUTs with
   `lforge debug names audit`.
+- Play BK2 movies with their sound in a window of their own, without leaving
+  the explorer.
 
 ## Known limitations
 
@@ -99,6 +116,9 @@ The CLI takes the same executable with `--exe`.
   so a second request is refused until the first finishes or is cancelled.
 - Files read from an archive are capped at 512 MB. The 3D viewport needs a
   Direct3D 12 capable GPU; the explorer and export do not.
+- 4K movies can drop frames or hold the picture on a machine whose decoder
+  cannot keep up. The sound and media time keep running, so the movie still
+  ends on time.
 
 ## Export safety
 
@@ -111,12 +131,19 @@ authentic original file.
 ## Verification
 
 This Beta requires no Visual C++ Redistributable. The packaged executables use
-the static MSVC runtime and import only Windows system DLLs.
+the static MSVC runtime. `lforge.exe` and the World Viewer import only Windows
+system DLLs. The desktop app also imports `avcodec-63.dll` and `avutil-61.dll`
+from the package, and `avfilter-12.dll` ships beside them.
 
 ## License and disclaimer
 
 Leonida Forge is free software under the GNU General Public License v3.0 or
-later. See `LICENSE.md`.
+later. See `LICENSE.md`. `THIRD-PARTY-NOTICES.md` names every bundled component
+and its licence. The Bink decoder libraries `avcodec-63.dll`, `avfilter-12.dll`
+and `avutil-61.dll` are built from Librempeg and are distributed under
+GPL-3.0-or-later; their complete corresponding source, including the script and
+configuration that build them, ships in the package as
+`librempeg-<commit>-source.tar.gz`.
 
 Leonida Forge is an independent, unofficial community project. It is not
 affiliated with or endorsed by Rockstar Games or Take-Two Interactive. Grand
