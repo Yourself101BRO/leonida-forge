@@ -69,10 +69,15 @@ they contain state that licence in their own source headers; the notice names th
 commit and the script that rebuilds them.
 
 The same licence requires the corresponding source wherever the libraries are
-distributed. `scripts/bundle-bink2-source.sh` archives a checkout at the pinned
-commit together with that build script and the configuration it applies, so the
-shipped libraries can be rebuilt from the archive alone. A checkout is refused
-unless its HEAD is the pinned commit and its tree is clean.
+distributed. A package therefore references the unmodified upstream revision at
+the pinned commit, plus `scripts/build-bink2-win64.ps1` at the application
+revision the package was built from, which records the configuration and the two
+corrections to the generated `ffbuild/config.mak`. The notices in the package and
+the Beta release notes carry those references;
+`scripts/bundle-bink2-source.sh` is an offline contingency tool that archives a
+checkout at the pinned commit together with that build script and the
+configuration it applies. A checkout is refused unless its HEAD is the pinned
+commit and its tree is clean.
 
 ## Testing
 

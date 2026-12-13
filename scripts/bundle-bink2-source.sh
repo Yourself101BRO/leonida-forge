@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
-# Bundles the decoder's corresponding source for redistribution with a binary.
+# Bundles the decoder's corresponding source into one archive.
 #
-# GCC-licensed object code must ship with its complete corresponding source,
-# including the scripts that control its compilation. The upstream tree is never
-# committed to this repository; this script archives a checkout at the pinned
-# commit together with scripts/build-bink2-win64.ps1 and the exact configuration
-# that script applies, so anyone can rebuild the shipped libraries.
+# Release packages do not ship this archive: they reference the unmodified
+# upstream revision at the pinned commit instead. This is an offline contingency
+# tool, for the case where that upstream location has to be replaced. It archives
+# a checkout at the pinned commit together with scripts/build-bink2-win64.ps1 and
+# the exact configuration that script applies, so anyone can rebuild the shipped
+# libraries from the archive alone. The upstream tree is never committed to this
+# repository.
 #
 # Usage:
-#   scripts/bundle-bink2-source.sh --source <checkout> --out dist/bink2-source.tar.gz
+#   scripts/bundle-bink2-source.sh --source <checkout> --out <file.tar.gz>
 #   scripts/bundle-bink2-source.sh --source <tree> --allow-unverified --out ...
 #
 # A checkout whose HEAD is not the pinned commit is refused. A tree without git

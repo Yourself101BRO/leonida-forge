@@ -11,9 +11,8 @@ target.
   desktop **Tools > World Viewer** menu.
 - `lforge.exe`: command-line interface.
 - `avcodec-63.dll`, `avfilter-12.dll`, `avutil-61.dll`: Bink video and audio
-  decoder libraries the desktop app uses for BK2 playback.
-- `librempeg-<commit>-source.tar.gz`: complete corresponding source of those
-  libraries, at the commit the package was built from.
+  decoder libraries the desktop app uses for BK2 playback. Their source is
+  unmodified upstream Librempeg; see **Corresponding source**.
 - `LICENSE.md`: GNU General Public License v3.0 or later.
 - `THIRD-PARTY-NOTICES.md`: bundled components and their licenses.
 
@@ -135,15 +134,33 @@ the static MSVC runtime. `lforge.exe` and the World Viewer import only Windows
 system DLLs. The desktop app also imports `avcodec-63.dll` and `avutil-61.dll`
 from the package, and `avfilter-12.dll` ships beside them.
 
+## Corresponding source
+
+The decoder libraries are built, unmodified, from Librempeg at commit
+`347a3c467ecb806f2e15b60599fb19229ccec69f`:
+
+- https://github.com/librempeg/librempeg/tree/347a3c467ecb806f2e15b60599fb19229ccec69f
+- https://github.com/librempeg/librempeg/archive/347a3c467ecb806f2e15b60599fb19229ccec69f.tar.gz
+
+That revision has no submodules, so the archive is the whole of its source.
+`scripts/build-bink2-win64.ps1` in the Leonida Forge repository, at the revision
+this package was built from, records the configure options, the tools it needs
+and the two corrections this revision requires to the generated
+`ffbuild/config.mak`. The script modifies no source file.
+
+GPLv3 section 6(d) covers this access. Whoever distributes this package remains
+responsible for keeping that source available for as long as the licence
+requires; if it stops being available at those locations, another one must be
+provided.
+
 ## License and disclaimer
 
 Leonida Forge is free software under the GNU General Public License v3.0 or
 later. See `LICENSE.md`. `THIRD-PARTY-NOTICES.md` names every bundled component
 and its licence. The Bink decoder libraries `avcodec-63.dll`, `avfilter-12.dll`
 and `avutil-61.dll` are built from Librempeg and are distributed under
-GPL-3.0-or-later; their complete corresponding source, including the script and
-configuration that build them, ships in the package as
-`librempeg-<commit>-source.tar.gz`.
+GPL-3.0-or-later; **Corresponding source** names where that source is published
+and the script that rebuilds them.
 
 Leonida Forge is an independent, unofficial community project. It is not
 affiliated with or endorsed by Rockstar Games or Take-Two Interactive. Grand

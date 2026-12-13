@@ -37,9 +37,11 @@ $cli = Join-Path $BinDir 'lforge.exe'
 $viewer = Join-Path $BinDir 'leonida-forge-world-viewer.exe'
 
 # The pinned decoder source the package notices name. An official package ships
-# only libraries a build recorded from this commit, together with their
-# corresponding source.
+# only libraries a build recorded from this commit. Corresponding source is
+# provided by reference: the unmodified upstream revision, plus the build script
+# at the application revision this package was built from.
 $decoderSourceCommit = '347a3c467ecb806f2e15b60599fb19229ccec69f'
+$decoderUpstream = 'https://github.com/librempeg/librempeg'
 $decoderLibraries = @('avcodec-63.dll', 'avfilter-12.dll', 'avutil-61.dll')
 
 
@@ -229,51 +231,75 @@ $components = $componentIds |
     ForEach-Object { $byId[$_] } |
     Where-Object { $_.source }
 $notices = Get-ThirdPartyNotices $components
-# The release workflow bundles the exact decoder source next to the binary. A
-# development package may not have one; an official package must, and it must be
-# the one this commit built.
-$sourceBundle = if ($decoderDlls.Count -gt 0 -and -not $AllowMissingDecoder) {
-    $required = Join-Path $OutputDir "librempeg-$decoderSourceCommit-source.tar.gz"
-    if (-not (Test-Path -LiteralPath $required)) {
-        throw "the corresponding source archive is missing ($required): an official package ships the source of the libraries it distributes"
+# Corresponding source is referenced, not shipped. The reference names the
+# unmodified upstream revision and the build script at the exact application
+# revision this package was built from, so the revision is read here instead of
+# being written into a tracked file that would have to name itself.
+$sourceRepository = $null
+$applicationRevision = $null
+if ($decoderDlls.Count -gt 0) {
+    $remote = (& git remote get-url origin 2>$null) -join ''
+    if ($remote -match 'github\.com[:/]([^/]+/[^/]+?)(?:\.git)?$') {
+        $sourceRepository = $Matches[1]
     }
-    Get-Item -LiteralPath $required
-} else {
-    Get-ChildItem -LiteralPath $OutputDir -Filter 'librempeg-*-source.tar.gz' -ErrorAction SilentlyContinue |
-        Sort-Object Name |
-        Select-Object -First 1
-}
-$sourceHash = $null
-if ($sourceBundle) {
-    $sourceHash = (Get-FileHash -LiteralPath $sourceBundle.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-    Copy-Item -LiteralPath $sourceBundle.FullName -Destination $stage
+    $applicationRevision = (& git rev-parse HEAD 2>$null) -join ''
+    if ($applicationRevision -notmatch '^[0-9a-f]{40}$') {
+        $applicationRevision = $null
+    }
+    if (-not $AllowMissingDecoder) {
+        if (-not $sourceRepository) {
+            throw 'origin is not a GitHub repository, so the package cannot name the revision that holds scripts/build-bink2-win64.ps1'
+        }
+        if (-not $applicationRevision) {
+            throw 'git rev-parse HEAD returned no commit, so the package cannot name the revision that holds scripts/build-bink2-win64.ps1'
+        }
+        if (@(& git status --porcelain).Count -gt 0) {
+            throw 'the working tree has uncommitted changes; an official package must be built from the committed revision its source reference names'
+        }
+    }
 }
 if ($decoderDlls.Count -gt 0) {
     $versions = ($decoderDlls | ForEach-Object { $_.Name }) -join ', '
-    $sourceSentence = if ($sourceBundle) {
-        "The complete corresponding source of the libraries ships in this package as $($sourceBundle.Name), SHA-256 $sourceHash."
+    $lines = @(
+        '## Bink video and audio decoder'
+        ''
+        "This package ships $versions, shared libraries built without modification from"
+        "Librempeg ($decoderUpstream) at commit"
+        "$decoderSourceCommit. The Bink video and Bink audio"
+        'decoders in that build state the GNU General Public License version 3 or later'
+        'in their own source headers, so the libraries are distributed under'
+        'GPL-3.0-or-later and this package as a whole is GPL-3.0-or-later, the licence of'
+        'LICENSE.md in this package. Librempeg''s configure banner reports version 2.1 of'
+        'the Lesser General Public License for this configuration; the per-file terms are'
+        'the ones that govern, and they are recorded here deliberately.'
+        ''
+        'The complete corresponding source of the libraries is the unmodified upstream'
+        'revision, at no charge:'
+        ''
+        "- $decoderUpstream/tree/$decoderSourceCommit"
+        "- $decoderUpstream/archive/$decoderSourceCommit.tar.gz"
+        ''
+        'That revision has no submodules, so the archive is the whole source. The build'
+        'inputs are the Leonida Forge build script:'
+        ''
+    )
+    if ($sourceRepository -and $applicationRevision) {
+        $lines += "- https://github.com/$sourceRepository/blob/$applicationRevision/scripts/build-bink2-win64.ps1"
     } else {
-        "The complete corresponding source of the libraries is the commit above, whose files are unmodified."
+        $lines += '- scripts/build-bink2-win64.ps1 at the application revision this development build came from'
     }
-    $notices += @"
-
-## Bink video and audio decoder
-
-This package ships $versions, shared libraries built without modification from
-Librempeg (https://github.com/librempeg/librempeg) at commit
-$decoderSourceCommit. The Bink video and Bink audio
-decoders in that build state the GNU General Public License version 3 or later
-in their own source headers, so the libraries are distributed under
-GPL-3.0-or-later and this package as a whole is GPL-3.0-or-later, the licence of
-LICENSE.md in this package. Librempeg's configure banner reports version 2.1 of
-the Lesser General Public License for this configuration; the per-file terms are
-the ones that govern, and they are recorded here deliberately.
-
-$sourceSentence scripts/build-bink2-win64.ps1 in the project repository records
-the exact configuration, the two build-graph corrections this revision needs,
-and the flags used, so the libraries can be rebuilt from that source. There is
-no offer of support or warranty beyond the licence.
-"@
+    $lines += @(
+        ''
+        'The script records the configure options, the tools it needs and the two'
+        'corrections this revision requires to the generated ffbuild/config.mak. It'
+        'modifies no source file.'
+        ''
+        'The libraries are conveyed under section 6(d) of GPLv3. Whoever distributes this'
+        'package remains responsible for that source staying available for as long as the'
+        'licence requires; if it stops being available there, another location must be'
+        'provided. There is no offer of support or warranty beyond the licence.'
+    )
+    $notices += "`n" + ($lines -join "`n") + "`n"
 }
 [IO.File]::WriteAllText(
     (Join-Path $stage 'THIRD-PARTY-NOTICES.md'),
