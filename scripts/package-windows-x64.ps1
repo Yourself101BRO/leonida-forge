@@ -36,6 +36,12 @@ $desktop = Join-Path $BinDir 'leonida-forge.exe'
 $cli = Join-Path $BinDir 'lforge.exe'
 $viewer = Join-Path $BinDir 'leonida-forge-world-viewer.exe'
 
+# The pinned decoder source the package notices name. An official package ships
+# only libraries a build recorded from this commit, together with their
+# corresponding source.
+$decoderSourceCommit = '347a3c467ecb806f2e15b60599fb19229ccec69f'
+$decoderLibraries = @('avcodec-63.dll', 'avfilter-12.dll', 'avutil-61.dll')
+
 
 . (Join-Path $PSScriptRoot 'pe-image.ps1')
 
@@ -78,26 +84,6 @@ function Get-ThirdPartyNotices {
 $desktopPe = Get-PeImage $desktop
 $cliPe = Get-PeImage $cli
 $viewerPe = Get-PeImage $viewer
-
-# The decoder is loaded from the application directory, so what ships is exactly
-# the three staged libraries, of the right architecture and with known imports.
-if ($decoderDlls.Count -gt 0) {
-    $allowed = @('KERNEL32.dll', 'bcrypt.dll', 'avcodec-63.dll', 'avfilter-12.dll', 'avutil-61.dll')
-    foreach ($dll in $decoderDlls) {
-        $image = Get-PeImage (Join-Path $stage $dll.Name)
-        if ($image.Machine -ne 0x8664) {
-            throw "$($dll.Name) is not an x64 library"
-        }
-        $unexpected = @($image.Imports | Where-Object { $allowed -notcontains $_ })
-        if ($unexpected) {
-            throw "$($dll.Name) imports unexpected libraries: $($unexpected -join ', ')"
-        }
-    }
-    $decoderImports = @($desktopPe.Imports | Where-Object { $_ -match '^av(codec|filter|util)-' })
-    if ($decoderImports.Count -eq 0) {
-        throw 'leonida-forge.exe does not import the packaged decoder, so the build ran without it'
-    }
-}
 
 $privatePaths = @($env:USERPROFILE, $root) | Where-Object { $_ }
 foreach ($image in @($desktopPe, $cliPe, $viewerPe)) {
@@ -168,6 +154,62 @@ if (Test-Path -LiteralPath $decoderBin) {
 if ($decoderDlls.Count -eq 0 -and -not $AllowMissingDecoder) {
     throw 'the decoder libraries are missing: build them with scripts/build-bink2-win64.ps1, or pass -AllowMissingDecoder for a development package'
 }
+
+# The decoder is loaded from the application directory, so what ships is exactly
+# the staged libraries, of the right architecture and with known imports. An
+# official package also ships only libraries whose manifest records the pinned
+# source and their exact bytes; a development package may omit both.
+if ($decoderDlls.Count -gt 0) {
+    if (-not $AllowMissingDecoder) {
+        $shipped = @($decoderDlls | ForEach-Object { $_.Name } | Sort-Object)
+        $expected = @($decoderLibraries | Sort-Object)
+        if (($shipped -join ',') -ne ($expected -join ',')) {
+            throw "the decoder libraries are $($shipped -join ', '), not $($expected -join ', ')"
+        }
+        $manifest = Join-Path $decoderRoot 'manifest.txt'
+        if (-not (Test-Path -LiteralPath $manifest)) {
+            throw "the decoder manifest is missing ($manifest): an official package ships only libraries a build recorded from the pinned source"
+        }
+        $lines = @(Get-Content -LiteralPath $manifest)
+        if ($lines.Count -lt 2 -or $lines[0] -notmatch '^source commit ([0-9a-f]{40})$') {
+            throw "$manifest does not start with the source commit it was built from"
+        }
+        if ($Matches[1] -ne $decoderSourceCommit) {
+            throw "the decoder manifest records $($Matches[1]), not the pinned $decoderSourceCommit"
+        }
+        $recorded = @{}
+        foreach ($line in $lines | Select-Object -Skip 1) {
+            if ($line -match '^([0-9a-f]{64})  (\S+)$') {
+                $recorded[$Matches[2]] = $Matches[1]
+            }
+        }
+        foreach ($dll in $decoderDlls) {
+            $actual = (Get-FileHash -LiteralPath $dll.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($recorded[$dll.Name] -ne $actual) {
+                throw "$($dll.Name) does not match the hash the decoder manifest records for it"
+            }
+        }
+    }
+    # The API sets in api-ms-win-crt-* are part of Windows 10 and later, so they
+    # are named here as system libraries rather than redistributables.
+    $allowed = @('KERNEL32.dll', 'bcrypt.dll') + $decoderLibraries
+    foreach ($dll in $decoderDlls) {
+        $image = Get-PeImage (Join-Path $stage $dll.Name)
+        if ($image.Machine -ne 0x8664) {
+            throw "$($dll.Name) is not an x64 library"
+        }
+        $unexpected = @($image.Imports | Where-Object {
+            $allowed -notcontains $_ -and $_ -notmatch '^api-ms-win-crt-'
+        })
+        if ($unexpected) {
+            throw "$($dll.Name) imports unexpected libraries: $($unexpected -join ', ')"
+        }
+    }
+    $decoderImports = @($desktopPe.Imports | Where-Object { $_ -match '^av(codec|filter|util)-' })
+    if ($decoderImports.Count -eq 0) {
+        throw 'leonida-forge.exe does not import the packaged decoder, so the build ran without it'
+    }
+}
 $tree = cargo tree --locked --target x86_64-pc-windows-msvc --edges normal --prefix none -p lforge-desktop -p lforge-cli -p lforge-world-viewer
 if ($LASTEXITCODE -ne 0) {
     throw 'cargo tree failed'
@@ -188,10 +230,19 @@ $components = $componentIds |
     Where-Object { $_.source }
 $notices = Get-ThirdPartyNotices $components
 # The release workflow bundles the exact decoder source next to the binary. A
-# development package may not have one; an official package must.
-$sourceBundle = Get-ChildItem -LiteralPath $OutputDir -Filter 'librempeg-*-source.tar.gz' -ErrorAction SilentlyContinue |
-    Sort-Object Name |
-    Select-Object -First 1
+# development package may not have one; an official package must, and it must be
+# the one this commit built.
+$sourceBundle = if ($decoderDlls.Count -gt 0 -and -not $AllowMissingDecoder) {
+    $required = Join-Path $OutputDir "librempeg-$decoderSourceCommit-source.tar.gz"
+    if (-not (Test-Path -LiteralPath $required)) {
+        throw "the corresponding source archive is missing ($required): an official package ships the source of the libraries it distributes"
+    }
+    Get-Item -LiteralPath $required
+} else {
+    Get-ChildItem -LiteralPath $OutputDir -Filter 'librempeg-*-source.tar.gz' -ErrorAction SilentlyContinue |
+        Sort-Object Name |
+        Select-Object -First 1
+}
 $sourceHash = $null
 if ($sourceBundle) {
     $sourceHash = (Get-FileHash -LiteralPath $sourceBundle.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -210,7 +261,7 @@ if ($decoderDlls.Count -gt 0) {
 
 This package ships $versions, shared libraries built without modification from
 Librempeg (https://github.com/librempeg/librempeg) at commit
-347a3c467ecb806f2e15b60599fb19229ccec69f. The Bink video and Bink audio
+$decoderSourceCommit. The Bink video and Bink audio
 decoders in that build state the GNU General Public License version 3 or later
 in their own source headers, so the libraries are distributed under
 GPL-3.0-or-later and this package as a whole is GPL-3.0-or-later, the licence of
