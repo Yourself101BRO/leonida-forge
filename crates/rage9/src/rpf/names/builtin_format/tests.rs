@@ -432,3 +432,57 @@ fn an_unknown_context_kind_or_an_owner_without_one_is_refused() {
         "an owner without a kind is refused"
     );
 }
+
+/// A LUT directory named by `LFORGE_LUT_ROUNDTRIP_DIR` must survive the
+/// generated artifact exactly.
+///
+/// This is how a real export is checked against the runtime path without
+/// replacing the bundled tables: every record's role, context, text, key and
+/// verification state has to come back unchanged, including the keys with no
+/// text, which only the audit reader sees.
+#[test]
+fn an_external_lut_directory_round_trips_through_the_artifact() {
+    let Ok(directory) = std::env::var("LFORGE_LUT_ROUNDTRIP_DIR") else {
+        return;
+    };
+    let directory = std::path::Path::new(&directory);
+    for class in Class::ALL {
+        let path = directory.join(class.lut_file());
+        let original = Lut::read(&path).unwrap_or_else(|err| {
+            panic!("cannot read {}: {err}", path.display());
+        });
+        let bytes = encode(&[(class, &original)]);
+        let decoded = super::decode_source(Box::leak(bytes.into_boxed_slice()), 0)
+            .expect("the artifact rebuilds the source");
+        assert_eq!(
+            decoded.namespace(),
+            original.namespace(),
+            "{}",
+            path.display()
+        );
+        assert_eq!(
+            decoded.entries(),
+            original.entries(),
+            "{} entries",
+            path.display()
+        );
+        assert_eq!(
+            decoded.strings(),
+            original.strings(),
+            "{} strings",
+            path.display()
+        );
+        assert_eq!(
+            decoded.unresolved(),
+            original.unresolved(),
+            "{} unresolved keys",
+            path.display()
+        );
+        assert_eq!(
+            decoded.is_stems(),
+            original.is_stems(),
+            "{} stems flag",
+            path.display()
+        );
+    }
+}
