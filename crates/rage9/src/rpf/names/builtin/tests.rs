@@ -1,5 +1,5 @@
 use super::*;
-use crate::rpf::names::{Key, joaat};
+use crate::rpf::names::{Key, NameContext, Use, joaat};
 
 fn key32_lut(name: &str, declared: u32) -> String {
     format!("# leonida-forge-lut: 1\n# namespace: key32\n\n0x{declared:08X}\t{name}\n")
@@ -80,6 +80,60 @@ fn a_missing_directory_reads_only_the_embedded_tables() {
     let directory = tempfile::tempdir().unwrap();
     let missing = directory.path().join("missing");
     assert_eq!(Builtin::load(Some(&missing)), Builtin::load(None));
+}
+
+/// A version 8 table beside the executable is the runtime path a native export
+/// takes. The scope of a name must survive the merge, and a key that only holds
+/// an unresolved role must not become a name.
+#[test]
+fn a_version_eight_table_beside_the_executable_keeps_native_scopes() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = Class::Metadata32.lut_file();
+    let named = crate::schema::hash::identifier_hash(b"owner_name");
+    let unresolved = 0x0012_3456u32;
+    let table = format!(
+        "# leonida-forge-lut: 8\n# namespace: metadata32\n\n\
+         0x{named:08X}\towner_name\tidentifier\tstructure:0x000000AB\n\
+         0x{unresolved:08X}\t\tidentifier\tstructure:0x000000AB\n"
+    );
+    std::fs::write(directory.path().join(file), table).unwrap();
+
+    let builtin = Builtin::load(Some(directory.path()));
+    let loaded = builtin.sources().last().expect("the file is read");
+    assert!(loaded.problem.is_none(), "{loaded:?}");
+    assert!(loaded.path.is_some());
+
+    let context = NameContext::structure(0x0000_00AB);
+    let key = Key::Metadata32(named);
+    assert_eq!(
+        builtin
+            .table()
+            .matching_use_in_context(key, Use::IDENTIFIER, Some(context))
+            .count(),
+        1,
+        "the name is resolved inside its owner"
+    );
+    assert_eq!(
+        builtin.table().matching_use(key, Use::IDENTIFIER).count(),
+        0,
+        "a scoped name is not a global name"
+    );
+    assert_eq!(
+        builtin
+            .table()
+            .matching_use_in_context(key, Use::IDENTIFIER, None)
+            .count(),
+        0,
+        "the global scope does not see an owner's name"
+    );
+    assert_eq!(
+        builtin
+            .table()
+            .matching_use(Key::Metadata32(unresolved), Use::IDENTIFIER)
+            .count(),
+        0,
+        "a key with no text never enters the name index"
+    );
 }
 
 /// The generated artifact must reproduce the table the canonical LUT text

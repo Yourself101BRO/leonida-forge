@@ -221,3 +221,214 @@ fn an_empty_source_set_is_a_valid_empty_table() {
     assert!(decoded.sources.is_empty());
     assert!(decoded.table == StringTable::default());
 }
+
+/// A source whose names belong to native owners and whose keys have roles with
+/// no text. The artifact must keep both, and the merged table must keep the
+/// owner of every name it holds.
+fn contextual_sample() -> Lut {
+    let structure = NameContext::structure(0x0000_00AB);
+    let enumeration = NameContext::enumeration(0x0000_00CD);
+    let hash = |text: &str| crate::schema::hash::identifier_hash(text.as_bytes());
+    Lut::stems_with_context(
+        Class::Metadata32,
+        [
+            (
+                Key::Metadata32(hash("owner_name")),
+                "owner_name".to_string(),
+                Use::IDENTIFIER,
+                Some(structure),
+            ),
+            (
+                Key::Metadata32(hash("member_value")),
+                "member_value".to_string(),
+                Use::IDENTIFIER,
+                Some(enumeration),
+            ),
+            (
+                Key::Metadata32(hash("global_text")),
+                "global_text".to_string(),
+                Use::TEXT,
+                None,
+            ),
+            (
+                Key::Metadata32(0x0012_3456),
+                String::new(),
+                Use::TEXT,
+                Some(structure),
+            ),
+            (
+                Key::Metadata32(0x0012_3457),
+                String::new(),
+                Use::IDENTIFIER,
+                None,
+            ),
+        ],
+    )
+    .expect("the contextual sample reproduces its keys")
+}
+
+#[test]
+fn a_version_two_artifact_keeps_roles_and_contexts() {
+    let structure = NameContext::structure(0x0000_00AB);
+    let enumeration = NameContext::enumeration(0x0000_00CD);
+    let lut = contextual_sample();
+    let bytes = encode(&[(Class::Metadata32, &lut)]);
+
+    let decoded = super::decode_source(Box::leak(bytes.clone().into_boxed_slice()), 0)
+        .expect("the source decodes");
+    assert_eq!(decoded.namespace(), Class::Metadata32);
+    assert_eq!(decoded.strings().len(), 3, "three named records");
+    let seen: Vec<(&str, Use, Option<NameContext>)> = decoded
+        .strings()
+        .iter()
+        .map(|string| (string.text.as_str(), string.uses, string.context))
+        .collect();
+    assert!(
+        seen.contains(&("owner_name", Use::IDENTIFIER, Some(structure))),
+        "a structure field keeps its owner: {seen:?}"
+    );
+    assert!(
+        seen.contains(&("member_value", Use::IDENTIFIER, Some(enumeration))),
+        "an enum member keeps its enumeration: {seen:?}"
+    );
+    assert!(
+        seen.contains(&("global_text", Use::TEXT, None)),
+        "a global name stays global: {seen:?}"
+    );
+    assert_eq!(
+        decoded.unresolved(),
+        [
+            Unresolved {
+                hash: Key::Metadata32(0x0012_3456),
+                uses: Use::TEXT,
+                context: Some(structure),
+            },
+            Unresolved {
+                hash: Key::Metadata32(0x0012_3457),
+                uses: Use::IDENTIFIER,
+                context: None,
+            },
+        ],
+        "an unresolved key keeps the role and the owner it was proved in"
+    );
+    assert_eq!(
+        decoded.unresolved_keys(),
+        vec![Key::Metadata32(0x0012_3456), Key::Metadata32(0x0012_3457)],
+        "both unresolved keys are listed"
+    );
+
+    let table = read(bytes).expect("the merged table decodes");
+    assert_eq!(
+        table.table.entries().len(),
+        3,
+        "only the named records enter the lookup table"
+    );
+    let owner = table
+        .table
+        .entries()
+        .iter()
+        .find(|entry| entry.name == "owner_name")
+        .expect("the scoped name is in the table");
+    assert_eq!(owner.context, Some(structure), "the merged entry keeps it");
+    assert_eq!(owner.uses, Use::IDENTIFIER);
+    let global = table
+        .table
+        .entries()
+        .iter()
+        .find(|entry| entry.name == "global_text")
+        .expect("the global name is in the table");
+    assert_eq!(global.context, None);
+}
+
+/// Rewrites a one-source artifact with 20-byte records, the version 1 layout,
+/// so the older reader path stays covered.
+fn as_version_one(bytes: &[u8]) -> Vec<u8> {
+    let count = get_u32(bytes, 16) as usize;
+    let sources_offset = get_u32(bytes, 28) as usize;
+    let records_offset = get_u32(bytes, 32) as usize;
+    let pool_offset = get_u32(bytes, 40) as usize;
+    let sources = &bytes[sources_offset..records_offset];
+    let pool = &bytes[pool_offset..];
+
+    let mut out = bytes[..HEADER_LEN].to_vec();
+    put_u16(&mut out, 8, VERSION_V1);
+    out.extend_from_slice(sources);
+    for index in 0..count {
+        let at = records_offset + index * RECORD_LEN;
+        out.extend_from_slice(&bytes[at..at + RECORD_LEN_V1]);
+    }
+    let new_records = HEADER_LEN + sources.len();
+    let new_pool = new_records + count * RECORD_LEN_V1;
+    put_u32(
+        &mut out,
+        32,
+        u32::try_from(new_records).expect("the file fits"),
+    );
+    put_u32(
+        &mut out,
+        36,
+        u32::try_from(new_pool).expect("the file fits"),
+    );
+    put_u32(
+        &mut out,
+        40,
+        u32::try_from(new_pool).expect("the file fits"),
+    );
+    out.extend_from_slice(pool);
+    let len = u32::try_from(out.len()).expect("the file fits");
+    put_u32(&mut out, 44, len);
+    let hash = hash_bytes(&out[HEADER_LEN..]);
+    put_u64(&mut out, 48, hash);
+    out
+}
+
+#[test]
+fn a_version_one_artifact_keeps_its_own_rules() {
+    let bytes = as_version_one(&sample());
+    let decoded = super::decode_source(Box::leak(bytes.clone().into_boxed_slice()), 0)
+        .expect("a version one artifact decodes");
+    assert_eq!(decoded.strings().len(), 2);
+    assert!(
+        decoded
+            .strings()
+            .iter()
+            .all(|string| string.context.is_none()),
+        "version one has no context"
+    );
+    assert_eq!(decoded.unresolved().len(), 1);
+
+    // A version one record with no text must stay role-free.
+    let mut damaged = bytes;
+    let at = HEADER_LEN + SOURCE_LEN + 2 * RECORD_LEN_V1;
+    assert_ne!(damaged[at + 16] & UNNAMED, 0, "the sample ends with a key");
+    damaged[at + 15] = Use::TEXT.bits();
+    assert!(
+        read(damaged).is_err(),
+        "a version one key with no text cannot state a role"
+    );
+}
+
+#[test]
+fn an_unknown_context_kind_or_an_owner_without_one_is_refused() {
+    let lut = contextual_sample();
+    let bytes = encode(&[(Class::Metadata32, &lut)]);
+    let mut bad_kind = bytes.clone();
+    bad_kind[record_offset(0) + 17] = 9;
+    assert!(read(bad_kind).is_err(), "an unknown kind is refused");
+
+    // The records follow the parsed order: every named record, then the keys
+    // with no text.
+    let global = lut
+        .strings()
+        .iter()
+        .position(|string| string.text == "global_text")
+        .expect("the global string is in the parsed table");
+    let mut stray_owner = bytes;
+    let at = record_offset(global);
+    assert_eq!(stray_owner[at + 17], CONTEXT_NONE, "the entry is global");
+    put_u32(&mut stray_owner, at + 18, 7);
+    assert!(
+        read(stray_owner).is_err(),
+        "an owner without a kind is refused"
+    );
+}

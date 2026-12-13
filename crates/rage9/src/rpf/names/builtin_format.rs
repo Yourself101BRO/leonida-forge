@@ -17,7 +17,7 @@
 //! ```text
 //! header        64 bytes
 //! sources       source_count * 48 bytes
-//! records       record_count * 20 bytes
+//! records       record_count * 24 bytes
 //! pool          pool_len bytes of concatenated UTF-8 names
 //! ```
 //!
@@ -50,12 +50,20 @@
 //! +14 key class       u8    Class::code
 //! +15 uses            u8    Use::bits
 //! +16 flags           u8
-//! +17 reserved        3 bytes, 0
+//! +17 context kind    u8    0 none, 1 structure, 2 enumeration
+//! +18 context owner   u32   0 when the kind is 0
+//! +22 reserved        2 bytes, 0
 //! ```
+//!
+//! A version 1 record is 20 bytes: it ends after the flags and has three
+//! reserved bytes, so it can carry neither a context nor a role on a key with
+//! no text. Version 2 adds both. The reader accepts either version and applies
+//! the stricter version 1 rules to a version 1 artifact.
 
 use std::collections::HashMap;
 use std::fmt;
 
+use super::context::{ContextKind, NameContext};
 use super::keys::{Class, Key};
 use super::lut::{Lut, LutEntry, LutString, Unresolved};
 use super::table::{StringTable, TableEntry};
@@ -63,13 +71,21 @@ use super::uses::Use;
 
 pub(crate) const MAGIC: [u8; 8] = *b"LFLUTBIN";
 /// The artifact version. Changing the layout requires a new version.
-pub(crate) const VERSION: u16 = 1;
+pub(crate) const VERSION: u16 = 2;
+/// The version whose records carry neither a context nor a role on a key with
+/// no text. It stays readable and keeps its stricter rules.
+const VERSION_V1: u16 = 1;
 /// The largest number of LUT files one artifact may hold.
 pub(crate) const MAX_SOURCES: usize = 8;
 
 pub(crate) const HEADER_LEN: usize = 64;
 const SOURCE_LEN: usize = 48;
-const RECORD_LEN: usize = 20;
+const RECORD_LEN_V1: usize = 20;
+const RECORD_LEN: usize = 24;
+
+const CONTEXT_NONE: u8 = 0;
+const CONTEXT_STRUCTURE: u8 = 1;
+const CONTEXT_ENUMERATION: u8 = 2;
 
 const VERIFIED: u8 = 1 << 0;
 const UNNAMED: u8 = 1 << 1;
@@ -135,6 +151,7 @@ struct Record<'a> {
     key: Key,
     name: Option<&'a str>,
     uses: Use,
+    context: Option<NameContext>,
     verified: bool,
     string: bool,
     omitted: bool,
@@ -182,7 +199,7 @@ pub(crate) fn encode(sources: &[(Class, &Lut)]) -> Vec<u8> {
                 name: entry.name.clone().into(),
                 uses: entry.uses,
                 declared: Some(entry.hash),
-                context: None,
+                context: entry.context,
             });
             verified += usize::from(entry.verified);
             added += usize::from(kept);
@@ -190,6 +207,7 @@ pub(crate) fn encode(sources: &[(Class, &Lut)]) -> Vec<u8> {
                 key: entry.hash,
                 name: Some(&entry.name),
                 uses: entry.uses,
+                context: entry.context,
                 verified: entry.verified,
                 string: false,
                 omitted: !kept,
@@ -203,7 +221,7 @@ pub(crate) fn encode(sources: &[(Class, &Lut)]) -> Vec<u8> {
                 name: string.text.clone().into(),
                 uses: string.uses,
                 declared: Some(string.hash),
-                context: None,
+                context: string.context,
             });
             verified += usize::from(string.verified);
             added += usize::from(kept);
@@ -211,6 +229,7 @@ pub(crate) fn encode(sources: &[(Class, &Lut)]) -> Vec<u8> {
                 key: string.hash,
                 name: Some(&string.text),
                 uses: string.uses,
+                context: string.context,
                 verified: string.verified,
                 string: true,
                 omitted: !kept,
@@ -223,10 +242,8 @@ pub(crate) fn encode(sources: &[(Class, &Lut)]) -> Vec<u8> {
             records.push(Record {
                 key: record.hash,
                 name: None,
-                // The binary artifact stays role-free for an unresolved key:
-                // the version 1 reader refuses a use here, and a text table
-                // keeps the role anyway.
-                uses: Use::UNKNOWN,
+                uses: record.uses,
+                context: record.context,
                 verified: false,
                 string: false,
                 omitted: false,
@@ -375,6 +392,18 @@ pub(crate) fn encode(sources: &[(Class, &Lut)]) -> Vec<u8> {
             flags |= OMITTED;
         }
         bytes[at + 16] = flags;
+        let (kind, owner) = match record.context {
+            None => (CONTEXT_NONE, 0),
+            Some(context) => (
+                match context.kind() {
+                    ContextKind::Structure => CONTEXT_STRUCTURE,
+                    ContextKind::Enumeration => CONTEXT_ENUMERATION,
+                },
+                context.owner(),
+            ),
+        };
+        bytes[at + 17] = kind;
+        put_u32(&mut bytes, at + 18, owner);
     }
 
     bytes[pool_offset..].copy_from_slice(&pool);
@@ -399,7 +428,7 @@ pub(crate) fn decode_table(data: &'static [u8]) -> Result<Decoded, FormatError> 
             name: std::borrow::Cow::Borrowed(name),
             uses: record.uses,
             declared: Some(record.key),
-            context: None,
+            context: record.context,
         });
     }
     debug_assert_eq!(
@@ -442,7 +471,7 @@ pub(crate) fn decode_source(data: &'static [u8], file_index: usize) -> Result<Lu
             hash: record.key,
             name: view.name(&record, pool)?.to_string(),
             uses: record.uses,
-            context: None,
+            context: record.context,
             verified: record.flags & VERIFIED != 0,
         });
     }
@@ -453,7 +482,7 @@ pub(crate) fn decode_source(data: &'static [u8], file_index: usize) -> Result<Lu
             hash: record.key,
             text: view.name(&record, pool)?.to_string(),
             uses: record.uses,
-            context: None,
+            context: record.context,
             verified: record.flags & VERIFIED != 0,
         });
     }
@@ -463,7 +492,7 @@ pub(crate) fn decode_source(data: &'static [u8], file_index: usize) -> Result<Lu
         unresolved.push(Unresolved {
             hash: record.key,
             uses: record.uses,
-            context: None,
+            context: record.context,
         });
     }
     Ok(Lut::from_parts(
@@ -482,6 +511,7 @@ struct RecordView {
     offset: u32,
     length: u16,
     uses: Use,
+    context: Option<NameContext>,
     flags: u8,
 }
 
@@ -489,6 +519,7 @@ struct View<'a> {
     data: &'a [u8],
     sources: Vec<SourceRecord>,
     record_count: u32,
+    record_len: usize,
     records_offset: usize,
     pool_offset: usize,
     pool_len: usize,
@@ -503,9 +534,15 @@ impl<'a> View<'a> {
             return Err(bad("the artifact magic is not LFLUTBIN"));
         }
         let version = get_u16(data, 8);
-        if version != VERSION {
-            return Err(bad(format!("artifact version {version} is not {VERSION}")));
-        }
+        let record_len = match version {
+            VERSION => RECORD_LEN,
+            VERSION_V1 => RECORD_LEN_V1,
+            other => {
+                return Err(bad(format!(
+                    "artifact version {other} is not {VERSION_V1} or {VERSION}"
+                )));
+            }
+        };
         if get_u16(data, 10) != 0 || get_u16(data, 14) != 0 {
             return Err(bad("the header flags or reserved word are not zero"));
         }
@@ -537,7 +574,7 @@ impl<'a> View<'a> {
             .checked_add(source_count * SOURCE_LEN)
             .ok_or_else(|| bad("the source section overflows"))?;
         let expected_pool = expected_records
-            .checked_add(record_count as usize * RECORD_LEN)
+            .checked_add(record_count as usize * record_len)
             .ok_or_else(|| bad("the record section overflows"))?;
         if sources_offset != expected_sources
             || records_offset != expected_records
@@ -611,6 +648,7 @@ impl<'a> View<'a> {
             data,
             sources,
             record_count,
+            record_len,
             records_offset,
             pool_offset,
             pool_len,
@@ -629,7 +667,12 @@ impl<'a> View<'a> {
                 return Err(bad(format!("record {number} is unnamed and omitted")));
             }
             if record.flags & UNNAMED != 0 {
-                if record.length != 0 || record.offset != 0 || !record.uses.is_unknown() {
+                if record.length != 0 || record.offset != 0 {
+                    return Err(bad(format!(
+                        "unnamed record {number} carries a name or a use"
+                    )));
+                }
+                if self.record_len == RECORD_LEN_V1 && !record.uses.is_unknown() {
                     return Err(bad(format!(
                         "unnamed record {number} carries a name or a use"
                     )));
@@ -654,15 +697,41 @@ impl<'a> View<'a> {
         if number >= self.record_count {
             return Err(bad(format!("record {number} is past the record array")));
         }
-        let at = self.records_offset + number as usize * RECORD_LEN;
+        let at = self.records_offset + number as usize * self.record_len;
         let key = read_key(&self.data[at..at + 8], self.data[at + 14], "record key")?;
         let uses = Use::from_bits(self.data[at + 15])
             .ok_or_else(|| bad(format!("record {number} has unknown uses")))?;
+        let context = if self.record_len == RECORD_LEN_V1 {
+            None
+        } else {
+            let kind = match self.data[at + 17] {
+                CONTEXT_NONE => None,
+                CONTEXT_STRUCTURE => Some(ContextKind::Structure),
+                CONTEXT_ENUMERATION => Some(ContextKind::Enumeration),
+                other => {
+                    return Err(bad(format!(
+                        "record {number} has an unknown context kind {other}"
+                    )));
+                }
+            };
+            let owner = get_u32(self.data, at + 18);
+            match kind {
+                None if owner != 0 => {
+                    return Err(bad(format!(
+                        "record {number} has an owner without a context kind"
+                    )));
+                }
+                None => None,
+                Some(ContextKind::Structure) => Some(NameContext::structure(owner)),
+                Some(ContextKind::Enumeration) => Some(NameContext::enumeration(owner)),
+            }
+        };
         Ok(RecordView {
             key,
             offset: get_u32(self.data, at + 8),
             length: get_u16(self.data, at + 12),
             uses,
+            context,
             flags: self.data[at + 16],
         })
     }

@@ -19,15 +19,16 @@ All integers are little endian. The artifact is:
 ```text
 header        64 bytes
 sources       source_count * 48 bytes
-records       record_count * 20 bytes
+records       record_count * 24 bytes
 pool          pool_len bytes of concatenated UTF-8 names
 ```
 
 Header fields: magic `LFLUTBIN`, format version, source count, record count,
 pool length, the section offsets, total file length and an FNV-1a payload hash.
 Two 32-bit fields are reserved and MUST be zero; the reserved section offset
-MUST equal the pool offset. Version 1 is the only version.
-A layout change MUST bump the version.
+MUST equal the pool offset. Version 2 is current and carries the role and the
+native context of every record. Version 1 stays readable and keeps its own
+rules; a layout change MUST bump the version.
 
 A source is one LUT file. Its record range is contiguous and sources follow one
 another, so the records tile the array. Within a source the records are the
@@ -44,14 +45,20 @@ A record is:
 +14 key class       u8    Class::code
 +15 uses            u8    Use::bits
 +16 flags           u8    verified, unnamed, string, omitted
-+17 reserved        3 bytes, 0
++17 context kind    u8    0 none, 1 structure, 2 enumeration
++18 context owner   u32   0 when the kind is 0
++22 reserved        2 bytes, 0
 ```
 
+A version 1 record is 20 bytes and ends after the flags, so it carries no
+context and states no role on a key with no text. The reader applies that
+stricter rule to a version 1 artifact instead of reinterpreting its bytes.
+
 A key with no text is kept for `debug names audit`; it is not part of the
-merged table. Its `uses` field is zero: the version 1 reader refuses a use on
-an unresolved record, so the binary artifact stays role-free and the text table
-keeps the role. A record the merge would not have kept is marked `omitted` and
-is also audit-only. The embedded files contain no such record.
+merged table. In version 2 it keeps the role and the owner its evidence proves,
+so the artifact says exactly what the text table says. A record the merge would
+not have kept is marked `omitted` and is also audit-only. The embedded files
+contain no such record.
 
 The reader validates every bound before reading: magic, version, section
 contiguity, source ranges, record ranges, name ranges, UTF-8, class codes, use
@@ -101,9 +108,9 @@ refuses a prefix it does not know or a short or long value. The table keys
 `(hash, role, context)` and a lookup with `None` never selects a scoped record.
 `NameIndex`, `Catalog` and the archive resolver keep the same separation; a
 known context is tried before the global record. The generated binary artifact
-remains version 1 and carries no context, because the production tables are
-global; a version 7 or 8 text table loaded locally keeps its contexts and its
-unresolved roles.
+is version 2 and carries the context of every named record and the role and
+context of every key with no text, so a rebuild from version 8 sources loses
+nothing; the embedded sources are version 6 and state no role.
 
 Records are sorted by unsigned key value, then global before scoped, then text,
 then role bits. Exact duplicates merge their role sets. A native-only export
