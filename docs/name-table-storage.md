@@ -48,8 +48,10 @@ A record is:
 ```
 
 A key with no text is kept for `debug names audit`; it is not part of the
-merged table. A record the merge would not have kept is marked `omitted` and is
-also audit-only. The embedded files contain no such record.
+merged table. Its `uses` field is zero: the version 1 reader refuses a use on
+an unresolved record, so the binary artifact stays role-free and the text table
+keeps the role. A record the merge would not have kept is marked `omitted` and
+is also audit-only. The embedded files contain no such record.
 
 The reader validates every bound before reading: magic, version, section
 contiguity, source ranges, record ranges, name ranges, UTF-8, class codes, use

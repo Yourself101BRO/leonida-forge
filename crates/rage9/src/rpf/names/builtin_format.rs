@@ -223,7 +223,10 @@ pub(crate) fn encode(sources: &[(Class, &Lut)]) -> Vec<u8> {
             records.push(Record {
                 key: record.hash,
                 name: None,
-                uses: record.uses,
+                // The binary artifact stays role-free for an unresolved key:
+                // the version 1 reader refuses a use here, and a text table
+                // keeps the role anyway.
+                uses: Use::UNKNOWN,
                 verified: false,
                 string: false,
                 omitted: false,
