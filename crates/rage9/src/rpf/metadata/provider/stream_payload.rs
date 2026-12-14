@@ -387,7 +387,6 @@ fn verifies_deflate(
     loop {
         if consumed == filled {
             match reader.read(&mut input) {
-                Ok(0) => return false,
                 Ok(n) => {
                     filled = n;
                     consumed = 0;
@@ -403,8 +402,9 @@ fn verifies_deflate(
             return false;
         };
         let took = (decoder.total_in() - before_in) as usize;
+        let made = decoder.total_out() - before_out;
         consumed += took;
-        produced += decoder.total_out() - before_out;
+        produced += made;
         if produced > logical_len {
             return false;
         }
@@ -414,7 +414,11 @@ fn verifies_deflate(
             return produced == logical_len
                 && trailing_is_zero(&mut reader, &input[consumed..filled]);
         }
-        if took == 0 {
+        // A full output buffer ends a step with no input consumed while the
+        // decoder still holds output, and a run inside the deflate window can
+        // be emitted the same way. Only a step that neither read nor wrote
+        // anything is a stall.
+        if took == 0 && made == 0 {
             return false;
         }
     }
@@ -629,6 +633,41 @@ mod tests {
         let last = stored.len() - 1;
         stored[last] = 1;
         assert!(!deflate_verifies(&stored, text.len() as u64, range));
+    }
+
+    #[test]
+    fn raw_deflate_verification_drains_a_full_output_buffer() {
+        use flate2::Compression;
+        use flate2::write::DeflateEncoder;
+
+        // An incompressible lead followed by a long run: a full output buffer
+        // inside the run makes the decoder emit more bytes from its window
+        // without consuming input.
+        let mut text: Vec<u8> = (0..120_000u32)
+            .map(|value| (value.wrapping_mul(2654435761) >> 24) as u8)
+            .collect();
+        text.extend(std::iter::repeat_n(0x41u8, 1 << 20));
+        for level in [
+            Compression::best(),
+            Compression::default(),
+            Compression::fast(),
+        ] {
+            let mut encoder = DeflateEncoder::new(Vec::new(), level);
+            encoder.write_all(&text).unwrap();
+            let compressed = encoder.finish().unwrap();
+            let mut stored = compressed;
+            let stored_len = stored.len() as u64;
+            let range = common();
+            apply_transform(&mut stored, 0, stored_len, cipher().parameter, &Toy, range);
+            assert!(
+                deflate_verifies(&stored, text.len() as u64, range),
+                "a valid stream verifies at compression level {level:?}"
+            );
+            assert!(
+                !deflate_verifies(&stored, text.len() as u64 - 1, range),
+                "a size that does not match the stream is refused"
+            );
+        }
     }
 
     #[test]
