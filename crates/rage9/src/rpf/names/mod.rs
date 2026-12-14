@@ -39,7 +39,8 @@ mod streaming_tests;
 pub use builtin::Builtin;
 pub use context::{ContextKind, NameContext};
 pub use extract::{
-    Extracted, HashCandidate, Kind as ExtractKind, Origin, Scanner, detect, extract, hash_literal,
+    Extracted, HashCandidate, Kind as ExtractKind, Limits as ExtractLimits, Origin, Scanner,
+    detect, extract, hash_literal,
 };
 pub use harvest::{
     Limits, Variant, VariantKind, candidate_variants, extract_identifiers, extract_strings,

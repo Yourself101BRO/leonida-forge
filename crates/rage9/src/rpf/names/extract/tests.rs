@@ -5,8 +5,8 @@ use super::*;
 fn limits() -> Limits {
     Limits {
         min_len: 4,
-        max_len: 512,
-        max_strings: 10_000,
+        max_run_bytes: 64 * 1024 * 1024,
+        dedupe_window: 10_000,
     }
 }
 
@@ -250,13 +250,57 @@ fn rbf0_names_and_text_values_are_extracted() {
 }
 
 #[test]
-fn the_string_limit_is_reported() {
-    let document = b"<root><a x=\"levels/one.rpf\"/><b x=\"levels/two.rpf\"/></root>";
+fn every_candidate_of_a_document_is_kept_however_many_there_are() {
+    let mut document = String::from("<root>");
+    for index in 0..2000 {
+        document.push_str(&format!("<v x=\"levels/props/{index:04}.ytd\"/>"));
+    }
+    document.push_str("</root>");
     let mut limits = limits();
-    limits.max_strings = 1;
-    let extracted = extract(Kind::Xml, document, limits);
-    assert!(extracted.truncated);
-    assert_eq!(extracted.candidates.len(), 1);
+    limits.dedupe_window = 1;
+    let extracted = extract(Kind::Xml, document.as_bytes(), limits);
+    assert!(extracted.parsed);
+    for index in 0..2000 {
+        assert!(
+            has(&extracted, &format!("levels/props/{index:04}.ytd")),
+            "value {index} is reported"
+        );
+    }
+    assert_eq!(extracted.oversize, 0);
+}
+
+#[test]
+fn a_value_longer_than_the_old_length_limit_is_kept_whole() {
+    let long: String = "names/".chars().chain("a".repeat(4096).chars()).collect();
+    let document = format!("<root><v x=\"{long}\"/></root>");
+    let extracted = extract(Kind::Xml, document.as_bytes(), limits());
+    assert!(extracted.parsed);
+    assert!(
+        has(&extracted, &long),
+        "the value is stored as it is, not up to a length bound"
+    );
+}
+
+#[test]
+fn a_run_longer_than_the_memory_bound_is_counted_and_not_hidden() {
+    let long = "a".repeat(1024);
+    let mut limits = limits();
+    limits.max_run_bytes = 64;
+    let extracted = extract(Kind::Binary, long.as_bytes(), limits);
+    assert!(!has(&extracted, &long));
+    assert_eq!(extracted.oversize, 1, "the run is reported as oversize");
+}
+
+#[test]
+fn a_text_reported_twice_after_the_dedupe_window_is_not_lost() {
+    let mut limits = limits();
+    limits.dedupe_window = 1;
+    let mut scanner = Scanner::new(Kind::Binary, limits);
+    scanner.push(b"levels/props/a.ytd\0levels/props/b.ytd\0levels/props/a.ytd\0");
+    scanner.finish();
+    let texts: Vec<String> = scanner.drain().into_iter().map(|c| c.text).collect();
+    assert!(texts.contains(&"levels/props/a.ytd".to_string()));
+    assert!(texts.contains(&"levels/props/b.ytd".to_string()));
 }
 
 #[test]

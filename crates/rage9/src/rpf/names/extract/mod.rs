@@ -20,6 +20,11 @@
 //! sequences at least that long that failed the shape rule or were not ASCII:
 //! those were plausible and were filtered out.
 //!
+//! No candidate is dropped for being long or for being one of many. A value is
+//! kept whole at any length, and the list is not cut short at a count; see
+//! [`Limits`] for the two memory bounds that remain and [`Extracted::oversize`]
+//! for the runs that could not be held.
+//!
 //! CDATA content is extracted, but `roxmltree` reports it as a text node, so
 //! [`Origin::Text`] covers both and the distinction is not preserved.
 
@@ -30,11 +35,49 @@ use std::sync::atomic::AtomicBool;
 
 use super::table::is_checked_name;
 use super::uses::Use;
-use super::{Class, Key, Limits};
+use super::{Class, Key};
 
 /// The largest document this module parses structurally. A larger payload is
 /// scanned with the streaming scanner instead.
 pub const MAX_DOCUMENT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Shortest run that can be text.
+pub const MIN_LEN: usize = 4;
+/// Most bytes of one run held in memory at a time.
+pub const MAX_RUN_BYTES: usize = 64 * 1024 * 1024;
+/// How many distinct texts the streaming scanner remembers to recognise a
+/// repeat.
+pub const DEDUPE_WINDOW: usize = 100_000;
+
+/// What one extraction reads and remembers.
+///
+/// No candidate is dropped for being long or for being one of many: a caller
+/// that stores evidence keeps a text whole and keys it by its digest. The
+/// numbers here bound this process's memory, and neither loses a text in
+/// silence.
+///
+/// - `min_len` is the shortest run that can be text at all.
+/// - `max_run_bytes` is how many bytes of one run may be held. A longer run is
+///   counted in [`Extracted::oversize`] instead of vanishing.
+/// - `dedupe_window` is how many distinct texts the scanner keeps to recognise
+///   a repeat of one already reported. The window is emptied when it is full,
+///   so a text may be reported again; the store merges the repeat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    pub min_len: usize,
+    pub max_run_bytes: usize,
+    pub dedupe_window: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            min_len: MIN_LEN,
+            max_run_bytes: MAX_RUN_BYTES,
+            dedupe_window: DEDUPE_WINDOW,
+        }
+    }
+}
 
 /// How the bytes of a payload are decoded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -188,8 +231,9 @@ pub struct Extracted {
     pub candidates: Vec<Candidate>,
     pub hashes: Vec<HashCandidate>,
     pub warnings: Vec<String>,
-    /// Set when `Limits::max_strings` cut the result short.
-    pub truncated: bool,
+    /// Runs longer than `Limits::max_run_bytes`, which could not be held in
+    /// memory and so were not classified.
+    pub oversize: u64,
     /// Sequences at least `Limits::min_len` bytes long that failed
     /// [`candidate_shape`] or were not ASCII. A run shorter than the minimum is
     /// counted in `excluded_short` instead, because the length limit excluded
@@ -296,14 +340,17 @@ pub struct Scanner {
     carry: Vec<u8>,
     /// Bytes of the run in progress, carried or not.
     run_bytes: usize,
-    /// The run in progress has grown past `max_len`, so it can no longer be a
-    /// candidate and its bytes are not kept.
+    /// The run in progress has grown past `max_run_bytes`, so it cannot be held
+    /// in memory and its bytes are released.
     overflow: bool,
     /// A character cut off by the end of the last chunk.
     tail: Vec<u8>,
+    /// Texts already reported, so a repeat is not reported again. The window is
+    /// emptied when it reaches `Limits::dedupe_window`: a repeat after that is
+    /// reported a second time and merged by the store, never lost.
     seen: HashSet<String>,
     out: Vec<Candidate>,
-    truncated: bool,
+    oversize: u64,
     rejected: u64,
     excluded_short: u64,
 }
@@ -320,16 +367,13 @@ impl Scanner {
             tail: Vec::new(),
             seen: HashSet::new(),
             out: Vec::new(),
-            truncated: false,
+            oversize: 0,
             rejected: 0,
             excluded_short: 0,
         }
     }
 
     pub fn push(&mut self, chunk: &[u8]) {
-        if self.out.len() >= self.limits.max_strings {
-            self.truncated = true;
-        }
         if self.tail.is_empty() {
             let consumed = self.scan(chunk);
             self.tail.extend_from_slice(&chunk[consumed..]);
@@ -361,8 +405,10 @@ impl Scanner {
         std::mem::take(&mut self.out)
     }
 
-    pub fn truncated(&self) -> bool {
-        self.truncated
+    /// Runs longer than `Limits::max_run_bytes`, which could not be held in
+    /// memory and so were not classified.
+    pub fn oversize(&self) -> u64 {
+        self.oversize
     }
 
     /// Sequences at least the minimum length that the shape policy rejected,
@@ -392,12 +438,13 @@ impl Scanner {
                             start = pos;
                         }
                         self.run_bytes += width;
-                        if self.run_bytes > self.limits.max_len && !self.overflow {
-                            // Nothing that follows can make it a candidate, and
-                            // the length limit excludes it rather than rejecting
-                            // it, so its bytes are dropped and it is counted as
-                            // neither.
+                        if self.run_bytes > self.limits.max_run_bytes && !self.overflow {
+                            // The run can no longer be held: its bytes are
+                            // released and it is counted once as oversize
+                            // rather than treated as a candidate or a
+                            // rejection.
                             self.overflow = true;
+                            self.oversize += 1;
                         }
                     } else {
                         self.run_bytes += width;
@@ -405,8 +452,9 @@ impl Scanner {
                             let mut encoded = [0u8; 4];
                             self.carry
                                 .extend_from_slice(character.encode_utf8(&mut encoded).as_bytes());
-                            if self.carry.len() > self.limits.max_len {
+                            if self.carry.len() > self.limits.max_run_bytes {
                                 self.overflow = true;
+                                self.oversize += 1;
                                 self.carry.clear();
                             }
                         }
@@ -455,7 +503,13 @@ impl Scanner {
 
     /// Classifies one finished run.
     fn close(&mut self, bytes: &[u8]) {
-        if self.overflow || bytes.len() > self.limits.max_len {
+        if self.overflow || bytes.len() > self.limits.max_run_bytes {
+            // An overlong run was already counted where its bytes were
+            // released; a run that grew past the bound by another route is
+            // counted here.
+            if !self.overflow {
+                self.oversize += 1;
+            }
             return;
         }
         if bytes.len() < self.limits.min_len {
@@ -471,9 +525,8 @@ impl Scanner {
             self.rejected += 1;
             return;
         }
-        if self.seen.len() >= self.limits.max_strings || self.out.len() >= self.limits.max_strings {
-            self.truncated = true;
-            return;
+        if self.seen.len() >= self.limits.dedupe_window {
+            self.seen.clear();
         }
         if !self.seen.insert(text.to_string()) {
             return;
@@ -634,7 +687,7 @@ fn scan_whole(encoding: Encoding, bytes: &[u8], limits: Limits, out: &mut Extrac
     scanner.push(bytes);
     scanner.finish();
     out.candidates.extend(scanner.drain());
-    out.truncated |= scanner.truncated();
+    out.oversize += scanner.oversize();
     out.rejected += scanner.rejected();
     out.excluded_short += scanner.excluded_short();
 }
@@ -646,7 +699,6 @@ fn scan_whole(encoding: Encoding, bytes: &[u8], limits: Limits, out: &mut Extrac
 /// applies [`candidate_shape`] to bytes it did not parse.
 pub fn acceptable(text: &str, limits: &Limits) -> bool {
     text.len() >= limits.min_len
-        && text.len() <= limits.max_len
         && is_checked_name(text)
         && !text.bytes().all(|byte| byte.is_ascii_digit())
         && !text.starts_with("0x")
@@ -779,10 +831,6 @@ fn extract_xml(bytes: &[u8], limits: Limits, out: &mut Extracted) -> bool {
     out.parsed = true;
     let mut collector = Collector::new(limits);
     for node in document.descendants() {
-        if collector.at_limit() {
-            out.truncated = true;
-            break;
-        }
         match node.node_type() {
             roxmltree::NodeType::Element => {
                 let tag = node.tag_name();
@@ -866,10 +914,6 @@ fn walk_document(value: &serde_json::Value, limits: Limits, out: &mut Extracted)
     let mut collector = Collector::new(limits);
     let mut stack = vec![(value, None::<String>)];
     while let Some((value, hint)) = stack.pop() {
-        if collector.at_limit() {
-            out.truncated = true;
-            break;
-        }
         match value {
             serde_json::Value::Object(object) => {
                 for (key, child) in object {
@@ -947,10 +991,6 @@ fn extract_lines(
     }
     let mut collector = Collector::new(limits);
     for line in text.lines() {
-        if collector.at_limit() {
-            out.truncated = true;
-            break;
-        }
         let line = line.trim();
         if line.is_empty()
             || line.starts_with('#')
@@ -997,10 +1037,6 @@ fn extract_delimited(bytes: &[u8], separator: u8, limits: Limits, out: &mut Extr
     out.parsed = true;
     let mut collector = Collector::new(limits);
     for line in text.lines() {
-        if collector.at_limit() {
-            out.truncated = true;
-            break;
-        }
         for field in split_fields(line, separator) {
             collector.push_text(&field, Origin::Value);
             if let Some(hash) = hash_literal(&field, None) {
@@ -1105,7 +1141,6 @@ struct Collector {
     candidates: Vec<Candidate>,
     hashes: Vec<HashCandidate>,
     seen_hashes: HashSet<HashCandidate>,
-    truncated: bool,
     rejected: u64,
 }
 
@@ -1117,17 +1152,7 @@ impl Collector {
             candidates: Vec::new(),
             hashes: Vec::new(),
             seen_hashes: HashSet::new(),
-            truncated: false,
             rejected: 0,
-        }
-    }
-
-    fn at_limit(&mut self) -> bool {
-        if self.candidates.len() >= self.limits.max_strings {
-            self.truncated = true;
-            true
-        } else {
-            false
         }
     }
 
@@ -1158,9 +1183,6 @@ impl Collector {
     }
 
     fn push_trimmed(&mut self, text: &str, origin: Origin, context: Option<NameContext>) {
-        if self.at_limit() {
-            return;
-        }
         if !acceptable(text, &self.limits) {
             // A parsed document's names are data, not scanned runs, so a name
             // that is too short is still a rejection rather than an exclusion
@@ -1180,13 +1202,12 @@ impl Collector {
     }
 
     fn hash(&mut self, hash: HashCandidate) {
-        if self.hashes.len() < self.limits.max_strings && self.seen_hashes.insert(hash.clone()) {
+        if self.seen_hashes.insert(hash.clone()) {
             self.hashes.push(hash);
         }
     }
 
     fn finish(self, out: &mut Extracted) {
-        out.truncated |= self.truncated;
         out.rejected += self.rejected;
         out.candidates = self.candidates;
         out.hashes = self.hashes;
