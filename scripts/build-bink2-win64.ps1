@@ -15,7 +15,8 @@
 
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory = $true)][string]$Source,
+    # The pinned checkout; the submodule at this path by default.
+    [string]$Source,
     [string]$OutputRoot,
     [string]$BashPath = 'C:\Program Files\Git\bin\bash.exe'
 )
@@ -24,11 +25,25 @@ $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 Set-Location -LiteralPath $root
 
+# The superproject records the revision in its gitlink, so the submodule and the
+# build cannot drift apart. The constant covers a detached tree such as the
+# corresponding-source package, which carries no superproject.
 $pinned = '347a3c467ecb806f2e15b60599fb19229ccec69f'
+$recorded = & git -C $root rev-parse --verify --quiet 'HEAD:third-party/bink2-src' 2>$null
+if ($LASTEXITCODE -eq 0 -and $recorded) {
+    $pinned = $recorded.Trim()
+}
 if (-not $OutputRoot) {
     $OutputRoot = Join-Path $root 'third-party\bink2-win64'
 }
 $OutputRoot = [IO.Path]::GetFullPath($OutputRoot)
+
+if (-not $Source) {
+    $Source = Join-Path $root 'third-party\bink2-src'
+}
+if (-not (Test-Path -LiteralPath $Source)) {
+    throw "the decoder source is missing at $Source; run git submodule update --init third-party/bink2-src"
+}
 
 $source = (Resolve-Path -LiteralPath $Source).Path
 if (Test-Path -LiteralPath (Join-Path $source '.git')) {
@@ -189,4 +204,4 @@ $hashes = Get-ChildItem -LiteralPath $bin -Filter *.dll |
 )
 
 Write-Host "Staged the decoder in $OutputRoot"
-Write-Host "Set LFORGE_BINK2_ROOT=$OutputRoot before building the desktop application."
+Write-Host "cargo build and cargo run now link it; LFORGE_BINK2_ROOT is set by .cargo/config.toml."

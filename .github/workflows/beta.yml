@@ -22,6 +22,9 @@ jobs:
     name: Check (Windows x64)
     runs-on: windows-2025
     timeout-minutes: 60
+    env:
+      # This job links the metadata-only backend; the decoder is a separate job.
+      LFORGE_BINK2_AUTOBUILD: "0"
 
     steps:
       - uses: actions/checkout@v7
@@ -59,7 +62,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # The decoder is built from pinned upstream source, never committed.
+      # The decoder is built from pinned upstream source, never committed; the
+      # submodule records which revision that is.
+      - name: Read the pinned decoder revision
+        id: pin
+        shell: bash
+        run: echo "commit=$(git rev-parse HEAD:third-party/bink2-src)" >> "$GITHUB_OUTPUT"
+
       - uses: msys2/setup-msys2@v2
         with:
           msystem: UCRT64
@@ -75,20 +84,18 @@ jobs:
         uses: actions/cache@v4
         with:
           path: third-party/bink2-win64
-          key: bink2-${{ hashFiles('scripts/build-bink2-win64.ps1') }}-347a3c467ecb806f2e15b60599fb19229ccec69f
+          key: bink2-${{ hashFiles('scripts/build-bink2-win64.ps1') }}-${{ steps.pin.outputs.commit }}
 
-      - name: Fetch the pinned source
+      - name: Check out the pinned source
         if: steps.decoder-cache.outputs.cache-hit != 'true'
-        run: |
-          git clone --filter=blob:none https://github.com/librempeg/librempeg.git third-party/bink2-src
-          git -C third-party/bink2-src checkout --detach 347a3c467ecb806f2e15b60599fb19229ccec69f
+        run: git submodule update --init --depth 1 third-party/bink2-src
 
       - name: Build the decoder
         if: steps.decoder-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           $env:PATH = "C:\msys64\ucrt64\bin;C:\msys64\usr\bin;$env:PATH"
-          pwsh -NoProfile -File scripts/build-bink2-win64.ps1 -Source third-party/bink2-src -BashPath C:\msys64\usr\bin\bash.exe
+          pwsh -NoProfile -File scripts/build-bink2-win64.ps1 -BashPath C:\msys64\usr\bin\bash.exe
 
       - name: Verify the staged decoder
         shell: pwsh
@@ -215,6 +222,7 @@ jobs:
             - https://github.com/librempeg/librempeg/tree/347a3c467ecb806f2e15b60599fb19229ccec69f
             - https://github.com/librempeg/librempeg/archive/347a3c467ecb806f2e15b60599fb19229ccec69f.tar.gz
             - Build inputs: https://github.com/${{ github.repository }}/blob/${{ github.sha }}/scripts/build-bink2-win64.ps1
+            - Pinned revision record: https://github.com/${{ github.repository }}/blob/${{ github.sha }}/.gitmodules
 
             The build script records the configure options and the two
             corrections to the generated `ffbuild/config.mak`; it modifies no

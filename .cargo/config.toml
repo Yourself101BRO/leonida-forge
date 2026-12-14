@@ -1,0 +1,9 @@
+# Cargo applies this table to every build, test and run in the repository, so
+# the bink2 crate finds the staged decoder without an exported variable.
+# `relative = true` resolves against the directory that holds `.cargo`, which is
+# the repository root, so the value never leaks a build machine's layout.
+#
+# The build script produces that prefix from the `third-party/bink2-src`
+# submodule when it is missing; `LFORGE_BINK2_AUTOBUILD=0` forbids that.
+[env]
+LFORGE_BINK2_ROOT = { value = "third-party/bink2-win64", relative = true }

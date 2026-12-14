@@ -1,0 +1,4 @@
+[submodule "third-party/bink2-src"]
+	path = third-party/bink2-src
+	url = https://github.com/librempeg/librempeg.git
+	shallow = true

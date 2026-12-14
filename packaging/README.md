@@ -137,12 +137,14 @@ from the package, and `avfilter-12.dll` ships beside them.
 ## Corresponding source
 
 The decoder libraries are built, unmodified, from Librempeg at commit
-`347a3c467ecb806f2e15b60599fb19229ccec69f`:
+`347a3c467ecb806f2e15b60599fb19229ccec69f`, which Leonida Forge records as the
+`third-party/bink2-src` submodule:
 
 - https://github.com/librempeg/librempeg/tree/347a3c467ecb806f2e15b60599fb19229ccec69f
 - https://github.com/librempeg/librempeg/archive/347a3c467ecb806f2e15b60599fb19229ccec69f.tar.gz
 
-That revision has no submodules, so the archive is the whole of its source.
+That revision has no nested submodules, so the archive is the whole of its
+source.
 `scripts/build-bink2-win64.ps1` in the Leonida Forge repository, at the revision
 this package was built from, records the configure options, the tools it needs
 and the two corrections this revision requires to the generated

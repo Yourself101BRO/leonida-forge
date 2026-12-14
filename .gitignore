@@ -1,6 +1,6 @@
 /target
 /dist
 
-# A decoder library built from pinned source is staged, never committed.
+# A decoder library built from pinned source is staged, never committed. The
+# source itself is a submodule, so the checked-out tree is not ignored.
 /third-party/bink2-win64/
-/third-party/bink2-src/

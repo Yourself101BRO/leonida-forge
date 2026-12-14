@@ -51,19 +51,29 @@ repository and is not committed. Without it the crate compiles a backend that
 reports the decoder as unavailable and the desktop shows the structural view of
 a movie instead of the player.
 
-```powershell
-# Once: build the library from source at the pinned commit, staged under
-# third-party\bink2-win64 (ignored by git).
-scripts\build-bink2-win64.ps1 -Source <path to the pinned checkout>
+The pinned upstream checkout is the `third-party/bink2-src` submodule, so the
+revision a build uses is the one the superproject records.
 
-# Afterwards the release scripts find the staged build by themselves.
+```powershell
+# Once per clone: fetch the pinned upstream source.
+git submodule update --init third-party/bink2-src
+
+# First Windows build: the bink2 crate builds the library into
+# third-party\bink2-win64 (ignored by git) and links it.
+cargo build -p lforge-desktop
+
+# The release scripts find the staged build by themselves.
 scripts\build-windows-x64.ps1
 ```
 
-The library is also needed for a local desktop build; point `LFORGE_BINK2_ROOT`
-at the staged directory before `cargo build`. The build script records the exact
-configuration, and the package ships the shared libraries beside the
-executables together with the licence notice. The libraries are
+`.cargo/config.toml` points `LFORGE_BINK2_ROOT` at the staged directory for every
+cargo invocation, and the crate copies the shared libraries beside the
+executables it produces, so `cargo build`, `cargo run` and `cargo test` need no
+exported variables. `LFORGE_BINK2_AUTOBUILD=0` turns the on-demand build off, and
+a clone without the submodule still builds the metadata-only backend.
+`scripts\build-bink2-win64.ps1` rebuilds the library explicitly. The build script
+records the exact configuration, and the package ships the shared libraries
+beside the executables together with the licence notice. The libraries are
 GPL-3.0-or-later, the same licence as this repository, because the Bink decoders
 they contain state that licence in their own source headers; the notice names the
 commit and the script that rebuilds them.
