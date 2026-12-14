@@ -538,3 +538,11 @@ fn a_non_dictionary_is_rejected_with_its_step() {
     );
     assert!(!is_dictionary(&system));
 }
+
+#[test]
+fn malformed_input_never_panics() {
+    let build = Build::default();
+    crate::malformed::sweep("texture dictionary", &build.system(), |bytes| {
+        parse_segments(bytes, build.graphics_len).is_ok()
+    });
+}

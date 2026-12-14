@@ -164,15 +164,19 @@ fn keeps_the_name_table_in_first_definition_order() {
     assert_eq!(document.strings.bytes, 4);
 }
 
-#[test]
-fn parses_the_versionless_header_with_four_byte_numbers() {
+fn versionless_sample() -> Vec<u8> {
     let body = element(
         0,
         Some(b"r"),
         &[],
         &value(1, 1, Some(b"n"), &[0xAA; VERSIONLESS_NUMBER_LEN]),
     );
-    let bytes = versionless(&body);
+    versionless(&body)
+}
+
+#[test]
+fn parses_the_versionless_header_with_four_byte_numbers() {
+    let bytes = versionless_sample();
     let document = parse(&bytes).unwrap();
     assert!(!document.header.versioned);
     assert_eq!(document.header.version, None);
@@ -720,4 +724,21 @@ fn a_length_prefixed_value_keeps_a_trailing_nul_as_its_own_byte() {
             .iter()
             .any(|diagnostic| diagnostic.message.contains("NUL"))
     );
+}
+
+#[test]
+fn malformed_input_never_panics() {
+    let limits = Limits::default();
+    let cancel = AtomicBool::new(false);
+    for (name, seed) in [
+        ("rbf0 versioned", sample()),
+        ("rbf0 versionless", versionless_sample()),
+    ] {
+        crate::malformed::sweep(name, &seed, |bytes| {
+            super::decode(bytes, &limits, &cancel).is_ok_and(|document| {
+                let _ = statistics(&document);
+                document.complete() && document.diagnostics.is_empty()
+            })
+        });
+    }
 }

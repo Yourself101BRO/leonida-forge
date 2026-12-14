@@ -71,15 +71,19 @@ fn parses_a_minimal_movie() {
     assert!(document.tags.iter().all(|tag| tag.length == 0));
 }
 
-#[test]
-fn accepts_short_and_long_tag_forms() {
+fn short_and_long_tags() -> Vec<u8> {
     let short = vec![0xAA; 10];
     let long = vec![0xBB; 0x100];
     let mut tags = tag(1000, &short);
     tags.extend_from_slice(&tag(2000, &long));
     tags.extend_from_slice(&tag(SHOW_FRAME, &[]));
     tags.extend_from_slice(&tag(END, &[]));
-    let bytes = payload(16, &tags);
+    payload(16, &tags)
+}
+
+#[test]
+fn accepts_short_and_long_tag_forms() {
+    let bytes = short_and_long_tags();
     let document = parse(&bytes).unwrap();
     assert_eq!(document.tags[0].length, 10);
     assert_eq!(document.tags[1].length, 0x100);
@@ -87,8 +91,7 @@ fn accepts_short_and_long_tag_forms() {
     assert_eq!(document.top_level, 4);
 }
 
-#[test]
-fn walks_the_nested_stream_of_tag_39() {
+fn nested_movie() -> Vec<u8> {
     let mut nested = u16v(0x1111);
     nested.extend_from_slice(&u16v(0x2222));
     nested.extend_from_slice(&tag(7, &[0x33; 4]));
@@ -96,7 +99,12 @@ fn walks_the_nested_stream_of_tag_39() {
     let mut tags = tag(NESTED_TAG, &nested);
     tags.extend_from_slice(&tag(SHOW_FRAME, &[]));
     tags.extend_from_slice(&tag(END, &[]));
-    let bytes = payload(14, &tags);
+    payload(14, &tags)
+}
+
+#[test]
+fn walks_the_nested_stream_of_tag_39() {
+    let bytes = nested_movie();
     let document = parse(&bytes).unwrap();
     assert_eq!(document.top_level, 3);
     assert_eq!(document.max_depth, 1);
@@ -233,4 +241,14 @@ fn stops_when_cancelled() {
     let cancel = AtomicBool::new(true);
     let err = super::parse(&payload(16, &empty_frame()), &Limits::default(), &cancel).unwrap_err();
     assert_eq!(err.kind, ErrorKind::Cancelled);
+}
+
+#[test]
+fn malformed_input_never_panics() {
+    for (name, seed) in [
+        ("gfx nested", nested_movie()),
+        ("gfx tag forms", short_and_long_tags()),
+    ] {
+        crate::malformed::sweep(name, &seed, |bytes| parse(bytes).is_ok());
+    }
 }

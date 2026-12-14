@@ -228,9 +228,8 @@ fn skeleton(bones: &[Spec<'_>]) -> Vec<u8> {
     skeleton_with(bones, Layout::default()).0
 }
 
-#[test]
-fn reads_bones_names_parents_and_identifiers() {
-    let system = skeleton(&[
+fn two_bones() -> Vec<u8> {
+    skeleton(&[
         Spec {
             name: Some("Root_Bone"),
             identifier: 0xAAAA_AAAA,
@@ -243,7 +242,12 @@ fn reads_bones_names_parents_and_identifiers() {
             identifier: 0xBBBB_BBBB,
             ..Spec::default()
         },
-    ]);
+    ])
+}
+
+#[test]
+fn reads_bones_names_parents_and_identifiers() {
+    let system = two_bones();
     let report = inspect(&system, SKELETON as u32);
     assert!(report.complete(), "{:?}", report.issues);
     assert_eq!(report.bone_count(), 2);
@@ -619,4 +623,11 @@ fn the_accepted_maximum_is_reported_rather_than_silently_capped() {
             ..
         }
     )));
+}
+
+#[test]
+fn malformed_input_never_panics() {
+    crate::malformed::sweep("skeleton", &two_bones(), |bytes| {
+        inspect(bytes, SKELETON as u32).complete()
+    });
 }

@@ -1905,3 +1905,11 @@ fn a_text_pool_without_a_final_nul_is_not_read() {
     };
     assert_eq!(category, "text_not_terminated");
 }
+
+#[test]
+fn malformed_input_never_panics() {
+    crate::malformed::sweep("pso", &sample(), |bytes| {
+        decode(bytes)
+            .is_ok_and(|document| document.status() == "decoded" && document.issues.is_empty())
+    });
+}

@@ -100,14 +100,17 @@ fn parse(build: &Build) -> Result<Report, Error> {
     super::parse(&build.payload(), &Limits::default())
 }
 
-#[test]
-fn a_framed_stream_spanning_two_blocks_is_counted() {
+fn framed_two_blocks() -> Build {
     let packet = vec![0xFCu8; 320];
     let stream = blocks(&[block(&[&packet]), block(&[&packet])]);
-    let build = Build::new(0xFF21, 1)
+    Build::new(0xFF21, 1)
         .push(TYPE_PHRASE, Build::phrase(CODEC_FRAMED, 640, 48_000))
-        .push(TYPE_STREAM, stream);
-    let report = parse(&build).unwrap();
+        .push(TYPE_STREAM, stream)
+}
+
+#[test]
+fn a_framed_stream_spanning_two_blocks_is_counted() {
+    let report = parse(&framed_two_blocks()).unwrap();
     assert_eq!(report.variant, 0xFF21);
     assert_eq!(report.streams, 1);
     assert_eq!(report.blocks.data, 2);
@@ -255,8 +258,7 @@ fn zero() -> Vec<u8> {
     vec![0u8; BLOCK_LEN]
 }
 
-#[test]
-fn ff25_pages_carry_sentinels_and_optional_metadata() {
+fn ff25_two_pages() -> Build {
     let packet = vec![0x78u8; 20];
     let page0 = blocks(&[sentinel(), block(&[&packet]), zero(), zero()]);
     let page1 = blocks(&[sentinel(), metadata(), block(&[&packet]), zero()]);
@@ -264,13 +266,17 @@ fn ff25_pages_carry_sentinels_and_optional_metadata() {
     stream.extend_from_slice(&page1);
     let mut build = Build::new(0xFF25, 1);
     build.table[0..2].copy_from_slice(&1u16.to_le_bytes());
-    let build = build
+    build
         .push(
             TYPE_PAGE,
             Build::page(2, 4 * BLOCK_LEN as u32, &[(20, 48_000, CODEC_FRAMED)]),
         )
-        .push(TYPE_STREAM, stream);
-    let report = parse(&build).unwrap();
+        .push(TYPE_STREAM, stream)
+}
+
+#[test]
+fn ff25_pages_carry_sentinels_and_optional_metadata() {
+    let report = parse(&ff25_two_pages()).unwrap();
     assert_eq!(report.blocks.sentinel, 2);
     assert_eq!(report.blocks.metadata, 1);
     assert_eq!(report.blocks.data, 2);
@@ -380,4 +386,21 @@ fn an_unsupported_variant_is_refused() {
     let mut bytes = Build::new(0xFF21, 1).payload();
     bytes[4..8].copy_from_slice(&((0xFF99u32 << 16) | 1).to_le_bytes());
     assert!(super::parse(&bytes, &Limits::default()).is_err());
+}
+
+#[test]
+fn malformed_input_never_panics() {
+    for (name, seed) in [
+        ("adat framed", framed_two_blocks().payload()),
+        ("adat paged", ff25_two_pages().payload()),
+    ] {
+        crate::malformed::sweep(name, &seed, |bytes| {
+            let report = super::parse(bytes, &Limits::default());
+            let Ok(streams) = streams(bytes) else {
+                return false;
+            };
+            let framed = streams.iter().all(|stream| !packets(stream).is_empty());
+            report.is_ok_and(|report| report.issues.is_empty()) && framed
+        });
+    }
 }

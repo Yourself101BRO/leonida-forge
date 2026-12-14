@@ -109,3 +109,15 @@ fn duplicates_are_counted_and_kept_out_of_the_key_detail() {
     assert_eq!(comparison.second_matches, 3);
     assert_eq!(comparison.second_keys, vec![5]);
 }
+
+#[test]
+fn malformed_input_never_panics() {
+    let seed = payload(&[(1, 100), (2, 100), (3, 200)], &[0xAB; 16]);
+    crate::malformed::sweep("edup", &seed, |bytes| {
+        let Ok(report) = parse(bytes, 1024) else {
+            return false;
+        };
+        let _ = compare(&report, &[1, 2, 4], 8);
+        true
+    });
+}

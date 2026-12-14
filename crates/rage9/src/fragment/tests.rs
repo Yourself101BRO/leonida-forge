@@ -207,3 +207,14 @@ fn a_short_segment_is_rejected() {
     let (system, _) = fragment("synthetic_prop.#ft");
     assert_eq!(header(&system[..0x20]), Err(Step::HeaderLen));
 }
+
+#[test]
+fn malformed_input_never_panics() {
+    let (system, graphics) = fragment("synthetic_prop.#ft");
+    crate::malformed::sweep("fragment system", &system, |bytes| {
+        header(bytes).is_ok() && inspect(bytes, &graphics).is_some()
+    });
+    crate::malformed::sweep("fragment graphics", &graphics, |bytes| {
+        inspect(&system, bytes).is_some()
+    });
+}

@@ -518,9 +518,8 @@ fn a_map_reports_its_buckets_and_the_entries_they_hold() {
     assert_eq!(entries.links.len(), 1);
 }
 
-#[test]
-fn a_graphics_block_resolves_through_its_pointer() {
-    let (system, graphics) = Builder::new()
+fn graphics_document() -> (Vec<u8>, Vec<u8>) {
+    Builder::new()
         .graphics_pages(1)
         .structure(StructureSpec {
             name: 0xAAAA_0001,
@@ -533,7 +532,12 @@ fn a_graphics_block_resolves_through_its_pointer() {
             records: vec![9_u32.to_le_bytes().to_vec()],
             place: Where::Graphics,
         })
-        .build();
+        .build()
+}
+
+#[test]
+fn a_graphics_block_resolves_through_its_pointer() {
+    let (system, graphics) = graphics_document();
     let document = decode(&system, &graphics).expect("a document");
     assert_eq!(document.status(), "decoded", "{:?}", document.issues);
     let block = &document.blocks[0];
@@ -1006,4 +1010,19 @@ fn a_structure_count_past_the_former_limit_is_bounded_by_the_segment() {
         err.to_string().contains("runs past the system segment"),
         "{err}"
     );
+}
+
+#[test]
+fn malformed_input_never_panics() {
+    let clean = |document: Result<Document, Error>| {
+        document.is_ok_and(|document| document.status() == "decoded" && document.issues.is_empty())
+    };
+    let (system, graphics) = text_document();
+    crate::malformed::sweep("odrp system", &system, |bytes| {
+        clean(decode(bytes, &graphics))
+    });
+    let (system, graphics) = graphics_document();
+    crate::malformed::sweep("odrp graphics", &graphics, |bytes| {
+        clean(decode(&system, bytes))
+    });
 }

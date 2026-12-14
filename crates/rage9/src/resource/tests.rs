@@ -104,12 +104,16 @@ fn split_streams_form_one_page() {
     );
 }
 
-#[test]
-fn a_resource_with_one_page_per_segment_is_complete() {
+fn one_page_per_segment() -> (Vec<u8>, Vec<u8>) {
     let mut sys = system(0x100, 0xD0, 1, 1);
     put(&mut sys, 0x20, SYSTEM_BASE + 0xD0);
     put(&mut sys, 0x30, GRAPHICS_BASE + 0x3000);
-    let graphics = vec![0xAB; 0x4000];
+    (sys, vec![0xAB; 0x4000])
+}
+
+#[test]
+fn a_resource_with_one_page_per_segment_is_complete() {
+    let (sys, graphics) = one_page_per_segment();
     let layout = analyze(&[&sys, &graphics]).unwrap();
     assert_eq!(layout.status(), Status::Complete, "{:?}", layout.issues());
     assert_eq!(layout.segment_len(Segment::System), 0x100);
@@ -297,4 +301,16 @@ fn too_many_pointer_like_values_are_not_all_checked() {
     let layout = analyze(&[&sys]).unwrap();
     assert!(!layout.pointers.checked);
     assert_eq!(layout.pointers.system as usize, MAX_POINTERS);
+}
+
+#[test]
+fn malformed_input_never_panics() {
+    let (system, graphics) = one_page_per_segment();
+    crate::malformed::sweep("resource", &system, |bytes| {
+        let _ = tag(bytes);
+        if let Some(offset) = page_map_offset(bytes) {
+            let _ = PageMap::parse(offset, bytes);
+        }
+        analyze(&[bytes, &graphics]).is_some_and(|layout| layout.status() == Status::Complete)
+    });
 }
