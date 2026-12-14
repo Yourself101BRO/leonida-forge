@@ -812,3 +812,15 @@ fn a_member_word_that_is_not_a_pointer_is_still_rejected() {
     assert!(!is_member_drawable_at(&system, &graphics, 0));
     assert!(inspect_member_at(&system, &graphics, 0).is_none());
 }
+
+#[test]
+fn malformed_input_never_panics() {
+    let (system, graphics) = drawable();
+    crate::malformed::sweep("drawable system", &system, |bytes| {
+        let _ = member_name_at(bytes, 0);
+        inspect(bytes, &graphics).is_some_and(|report| report.issues.is_empty())
+    });
+    crate::malformed::sweep("drawable graphics", &graphics, |bytes| {
+        inspect(&system, bytes).is_some_and(|report| report.issues.is_empty())
+    });
+}

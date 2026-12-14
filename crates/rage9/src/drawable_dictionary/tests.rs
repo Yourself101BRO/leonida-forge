@@ -278,3 +278,14 @@ fn a_short_segment_is_rejected() {
         Err(Error::NotADictionary(Step::HeaderLen))
     );
 }
+
+#[test]
+fn malformed_input_never_panics() {
+    let (system, graphics) = dictionary(2);
+    crate::malformed::sweep("drawable dictionary system", &system, |bytes| {
+        parse(bytes, &graphics).is_ok()
+    });
+    crate::malformed::sweep("drawable dictionary graphics", &graphics, |bytes| {
+        parse(&system, bytes).is_ok()
+    });
+}

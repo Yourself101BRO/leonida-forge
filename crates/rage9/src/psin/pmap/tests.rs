@@ -134,8 +134,8 @@ fn reference(offset: u32, block: u32) -> u32 {
     (offset << 20) | block
 }
 
-#[test]
-fn reads_a_structure_an_enumeration_and_their_instances() {
+/// A two-field structure, an enumeration of two members, and one instance.
+fn structure_and_enumeration() -> Vec<u8> {
     // Type 0x100000 is a two-field structure: a 32-bit hash and a flag.
     let ty = structure(
         0x0010_0000,
@@ -149,7 +149,7 @@ fn reads_a_structure_an_enumeration_and_their_instances() {
     // Type 0x0F000000 is an enumeration of two members.
     let en = enumeration(0x0F00_0000, &[(0x0AAA_0001, 0), (0x0AAA_0002, 1)]);
     let block = vec![0x11, 0x22, 0x33, 0x44, 0x01];
-    let payload = container(
+    container(
         &[(1, names(&["chassis"])), (0x0010_0000, block)],
         &[ty, en],
         None,
@@ -164,7 +164,12 @@ fn reads_a_structure_an_enumeration_and_their_instances() {
             body.extend_from_slice(&[0; 4]);
             body
         }),
-    );
+    )
+}
+
+#[test]
+fn reads_a_structure_an_enumeration_and_their_instances() {
+    let payload = structure_and_enumeration();
 
     let document = decode(&payload).expect("a PMAP document");
     assert_eq!(document.status(), "decoded");
@@ -748,4 +753,11 @@ fn an_stfn_leading_word_is_not_claimed_as_a_count() {
     assert_eq!(identifiers.tag, *b"STFN");
     assert_eq!(identifiers.leading, Some(0x8306_0001));
     assert_eq!(identifiers.tables[0].entries.len(), 1);
+}
+
+#[test]
+fn malformed_input_never_panics() {
+    crate::malformed::sweep("pmap", &structure_and_enumeration(), |bytes| {
+        decode(bytes).is_ok_and(|document| document.status() == "decoded")
+    });
 }

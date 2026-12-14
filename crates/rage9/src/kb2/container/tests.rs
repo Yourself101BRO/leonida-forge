@@ -242,3 +242,13 @@ fn a_read_past_the_payload_is_an_error_not_a_short_read() {
     );
     assert!(source.read_exact_at(u64::MAX, &mut [0u8; 4]).is_err());
 }
+
+#[test]
+fn malformed_input_never_panics() {
+    crate::malformed::sweep("kb2 container", &payload(), |bytes| {
+        let Ok(container) = Container::parse(bytes, &Limits::default()) else {
+            return false;
+        };
+        (0..container.frame_count().min(16)).all(|index| container.frame(index).is_ok())
+    });
+}

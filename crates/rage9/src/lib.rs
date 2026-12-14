@@ -11,6 +11,8 @@ pub mod edup;
 pub mod fragment;
 pub mod gfx;
 pub mod kb2;
+#[cfg(test)]
+mod malformed;
 pub mod odrp;
 pub mod psin;
 pub mod rbf0;

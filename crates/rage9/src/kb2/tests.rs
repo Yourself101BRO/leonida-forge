@@ -171,20 +171,24 @@ fn a_frame_beyond_the_declared_extent_is_reported() {
     );
 }
 
-#[test]
-fn audio_records_are_counted_with_empty_and_non_empty_entries() {
-    // Two frames, one track. Frame 0 has an empty record, frame 1 a packet.
+/// Two frames, one track. Frame 0 has an empty record, frame 1 a packet.
+fn one_audio_track() -> Vec<u8> {
     let record = audio_record(8, 32, 4);
     let mut frame0 = vec![0u8; 4];
     frame0.extend_from_slice(&[0xAA; 4]);
     let mut frame1 = record.clone();
     frame1.extend_from_slice(&[0xBB; 4]);
-    let bytes = Build {
+    Build {
         frames: vec![frame0, frame1],
         tracks: vec![(145_920, 0x7000_BB80, 0)],
         ..Build::default()
     }
-    .payload();
+    .payload()
+}
+
+#[test]
+fn audio_records_are_counted_with_empty_and_non_empty_entries() {
+    let bytes = one_audio_track();
     let report = parse(&bytes, &Limits::default()).unwrap();
     assert_eq!(report.tracks, 1);
     assert_eq!(report.audio[0].decoded_max, 145_920);
@@ -322,4 +326,15 @@ fn excessive_counts_are_refused() {
     }
     .payload();
     assert!(parse(&bytes, &limits).is_err());
+}
+
+#[test]
+fn malformed_input_never_panics() {
+    crate::malformed::sweep("kb2", &one_audio_track(), |bytes| {
+        parse(bytes, &Limits::default()).is_ok_and(|report| {
+            report.issues.is_empty()
+                && report.failures.is_empty()
+                && report.audio_records.violations == 0
+        })
+    });
 }

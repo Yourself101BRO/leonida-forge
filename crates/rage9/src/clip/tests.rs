@@ -405,9 +405,8 @@ fn simple_fixture(block: BlockSpec, frames: u16, duration: f32) -> Vec<u8> {
     )
 }
 
-#[test]
-fn reads_a_dictionary_clip_and_animation() {
-    let system = simple_fixture(
+fn three_frames() -> Vec<u8> {
+    simple_fixture(
         BlockSpec {
             frames: 3,
             class0: vec![(0, [0.0, 0.0, 0.0])],
@@ -416,7 +415,12 @@ fn reads_a_dictionary_clip_and_animation() {
         },
         3,
         0.2,
-    );
+    )
+}
+
+#[test]
+fn reads_a_dictionary_clip_and_animation() {
+    let system = three_frames();
     let dictionary = read_dictionary(&system).unwrap();
     assert_eq!(dictionary.name.as_deref(), Some("test@dictionary"));
     assert_eq!(dictionary.key, Some(0x0BAD_F00D));
@@ -1102,4 +1106,18 @@ fn a_real_clip_dictionary_decodes() {
             .flat_map(|block| block.encodings.iter().copied())
             .collect::<std::collections::BTreeSet<_>>()
     );
+}
+
+#[test]
+fn malformed_input_never_panics() {
+    crate::malformed::sweep("clip", &three_frames(), |bytes| {
+        let Ok(dictionary) = read_dictionary(bytes) else {
+            return false;
+        };
+        let animations = dictionary.animations.iter().all(|animation| {
+            read_animation(bytes, animation.at, animation.key)
+                .is_ok_and(|animation| animation.issues.is_empty())
+        });
+        dictionary.complete && animations
+    });
 }

@@ -414,3 +414,18 @@ fn the_pmap_directory_crosses_the_former_block_limit() {
     let report = parse(&pmap_payload(&blocks, false)).unwrap();
     assert_eq!(report.blocks.unwrap().blocks.len(), 16_385);
 }
+
+#[test]
+fn malformed_input_never_panics() {
+    let lsch = lsch_payload(
+        &[(0x0102_0304, 32), (0x0203_0405, 48)],
+        &lsch_body(768, 2, &[0u8; 16]),
+        &lenm_exact(3),
+    );
+    let pmap = pmap_payload(&[(1, vec![0x41; 12]), (0x100, vec![0x42; 20])], false);
+    for (name, seed) in [("psin lsch", lsch), ("psin pmap", pmap)] {
+        crate::malformed::sweep(name, &seed, |bytes| {
+            parse(bytes).is_ok_and(|report| report.issues.is_empty())
+        });
+    }
+}

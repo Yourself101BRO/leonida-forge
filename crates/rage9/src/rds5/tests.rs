@@ -567,11 +567,17 @@ fn classifies_blocks_by_class_id_and_header() {
     assert_eq!(container.blocks[1].storage, Storage::Unread);
 }
 
-#[test]
-fn decodes_a_zlib_block_and_reports_padding() {
+/// One decodable block and the bytes it inflates to.
+fn one_zlib_block() -> (Vec<u8>, Vec<u8>) {
     // Inflated lengths are multiples of 0x1000, as every measured case.
     let data: Vec<u8> = (0..0x2000u32).map(|value| value as u8).collect();
     let bytes = Build::default().build(&[zlib(&data)], 0);
+    (data, bytes)
+}
+
+#[test]
+fn decodes_a_zlib_block_and_reports_padding() {
+    let (data, bytes) = one_zlib_block();
     let mut container = read(&bytes).unwrap();
     let mut source = Cursor::new(&bytes);
     container
@@ -1302,4 +1308,33 @@ fn reports_a_descriptor_that_does_not_exist() {
     .unwrap_err()
     .to_string();
     assert!(err.contains("does not exist"), "{err}");
+}
+
+#[test]
+fn malformed_input_never_panics() {
+    let (_, seed) = one_zlib_block();
+    let cancel = AtomicBool::new(false);
+    crate::malformed::sweep("rds5", &seed, |bytes| {
+        let Ok(mut container) = read(bytes) else {
+            return false;
+        };
+        let mut source = Cursor::new(bytes);
+        if container
+            .classify(&mut source, usize::MAX, &cancel)
+            .is_err()
+        {
+            return false;
+        }
+        (0..container.blocks.len() as u32).all(|index| {
+            decode_block(
+                &mut source,
+                &mut container,
+                index,
+                &Limits::default(),
+                &cancel,
+                |_| Ok(()),
+            )
+            .is_ok()
+        })
+    });
 }
