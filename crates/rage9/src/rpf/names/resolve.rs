@@ -652,4 +652,7 @@ fn namespace(row: &RowKey, names: &[Name], types: &Types) -> Namespace {
 #[path = "resolve/context_tests.rs"]
 mod context_tests;
 #[cfg(test)]
+#[path = "resolve/roleless_tests.rs"]
+mod roleless_tests;
+#[cfg(test)]
 mod tests;

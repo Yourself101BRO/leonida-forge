@@ -268,6 +268,62 @@ fn contextual_sample() -> Lut {
 }
 
 #[test]
+fn a_version_two_artifact_keeps_a_role_less_name_global_and_role_less() {
+    let lut = Lut::stems(
+        Class::Key32,
+        [
+            (
+                Key::Key32(joaat(b"vehicles.ytd")),
+                "vehicles.ytd".to_string(),
+                Use::UNKNOWN,
+            ),
+            (
+                Key::Key32(joaat(b"alpha")),
+                "alpha".to_string(),
+                Use::FILENAME,
+            ),
+        ],
+    )
+    .expect("the sample records reproduce their keys");
+    let bytes = encode(&[(Class::Key32, &lut)]);
+    let decoded =
+        super::decode_source(Box::leak(bytes.into_boxed_slice()), 0).expect("the source decodes");
+    assert_eq!(decoded.namespace(), Class::Key32);
+    let roleless: Vec<&str> = decoded
+        .strings()
+        .iter()
+        .filter(|string| string.uses.is_unknown())
+        .map(|string| string.text.as_str())
+        .collect();
+    assert_eq!(
+        roleless,
+        ["vehicles.ytd"],
+        "the name keeps its absence of a role"
+    );
+    assert!(
+        decoded
+            .strings()
+            .iter()
+            .all(|string| string.uses.is_unknown() || string.context.is_none()),
+        "no role-less name claims an owner"
+    );
+    let text = decoded.to_text();
+    assert!(
+        text.contains(&format!(
+            "{}\tvehicles.ytd\tunknown\n",
+            Key::Key32(joaat(b"vehicles.ytd")).canonical()
+        )),
+        "the text form states the absence of a role: {text:?}"
+    );
+    let again = Lut::parse(text.as_bytes()).expect("the text form parses");
+    assert_eq!(
+        again.strings().len(),
+        decoded.strings().len(),
+        "the text form and the artifact agree"
+    );
+}
+
+#[test]
 fn a_version_two_artifact_keeps_roles_and_contexts() {
     let structure = NameContext::structure(0x0000_00AB);
     let enumeration = NameContext::enumeration(0x0000_00CD);
