@@ -89,12 +89,18 @@ pub fn page_split<R: Read + Seek>(
         // that reading instead.
         if lengths.len() as u64 == declared {
             groups = lengths.iter().map(|&len| (1, len)).collect();
-        } else {
+        } else if groups.len() as u64 > declared || groups.len() < usize::from(map.system_pages) {
             return Err(Error::Changed(format!(
                 "the chunks describe {} pages but the page map declares {declared}",
                 groups.len()
             )));
         }
+        // Otherwise the chunks hold every system page and fewer pages than the
+        // map declares: the graphics segment is stored in fewer, larger chunks
+        // than it has pages. The boundary is the end of the last system page,
+        // which the leading groups still give, and the graphics page count
+        // stays the map's. The 0DRP rows of `s09_w05_s12_w08_instance_placement`
+        // store their two graphics pages as one 196,608-byte chunk.
     }
     let total = groups
         .iter()
@@ -119,6 +125,13 @@ pub fn page_split<R: Read + Seek>(
         ));
     };
     let graphics_len = total - system_len;
+    if map.graphics_pages > 0 && graphics_len < u64::from(map.graphics_pages) {
+        return Err(Error::Changed(format!(
+            "the page map declares {} graphics pages but the chunks leave {graphics_len} bytes \
+             after the {system_len}-byte system segment",
+            map.graphics_pages
+        )));
+    }
     if map_offset
         .checked_add(map_len)
         .is_none_or(|end| end > system_len)
@@ -236,6 +249,26 @@ mod tests {
         let bytes = payload(0x2000, 0x40, 1, 1);
         let err = split(&bytes, &[0x1000, 0x1000, 0x1000]).unwrap_err();
         assert!(err.to_string().contains("page map declares"), "{err}");
+    }
+
+    #[test]
+    fn a_graphics_segment_stored_in_one_chunk_keeps_its_map_page_count() {
+        let system = 10_992usize;
+        let graphics = 196_608usize;
+        let bytes = payload(system + graphics, 0x15e0, 1, 2);
+        let split = split(&bytes, &[system as u32, graphics as u32]).unwrap();
+        assert_eq!(
+            (split.system_len, split.graphics_len),
+            (system as u64, graphics as u64)
+        );
+        assert_eq!((split.system_pages, split.graphics_pages), (1, 2));
+    }
+
+    #[test]
+    fn graphics_pages_without_graphics_bytes_are_rejected() {
+        let bytes = payload(0x2000, 0x40, 1, 1);
+        let err = split(&bytes, &[0x2000]).unwrap_err();
+        assert!(err.to_string().contains("graphics pages"), "{err}");
     }
 
     #[test]
