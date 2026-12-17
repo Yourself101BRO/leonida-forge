@@ -1777,6 +1777,27 @@ mod tests {
         assert!(tables.schema.is_empty());
     }
 
+    /// A built-in table for tests that need it to name something. The
+    /// production table is an artifact beside the executable, so a test
+    /// binary without one must supply its own.
+    fn fixture_builtin() -> &'static Builtin {
+        static FIXTURE: std::sync::OnceLock<&'static Builtin> = std::sync::OnceLock::new();
+        FIXTURE.get_or_init(|| {
+            let dir = tempfile::tempdir().expect("a temporary directory");
+            let name = "Position";
+            let key = lforge_rage9::schema::identifier_hash(name.as_bytes());
+            std::fs::write(
+                dir.path().join("joaat-case-sensitive.lut"),
+                format!(
+                    "# leonida-forge-lut: 8\n# namespace: metadata32\n\n\
+                     0x{key:08X}\t{name}\tidentifier\n"
+                ),
+            )
+            .expect("the fixture table");
+            Box::leak(Box::new(Builtin::load_files(None, Some(dir.path()))))
+        })
+    }
+
     #[test]
     fn the_builtin_table_is_read_only_when_a_name_is_needed() {
         let tables = load_name_tables(std::path::Path::new("none.rpf"), &[])
@@ -1787,7 +1808,10 @@ mod tests {
         );
         let builtin = tables.builtin();
         assert!(tables.builtin_initialized());
-        assert!(!builtin.is_empty(), "the built-in table has names");
+        assert!(
+            std::ptr::eq(builtin, Builtin::shared()),
+            "every caller reads the one process-wide table"
+        );
         assert!(
             std::ptr::eq(builtin, tables.builtin()),
             "the table is read once"
@@ -1800,6 +1824,14 @@ mod tests {
             .expect("an archive with no local table");
         let second = load_name_tables(std::path::Path::new("none.rpf"), &[])
             .expect("an archive with no local table");
+        first
+            .builtin
+            .set(fixture_builtin())
+            .expect("the lock is free");
+        second
+            .builtin
+            .set(fixture_builtin())
+            .expect("the lock is free");
         let left = first.catalog();
         let right = second.catalog();
         assert!(!left.is_empty(), "the built-in tables name something");

@@ -1,0 +1,4 @@
+# The name table shards are generated text with a fixed byte layout: the built
+# container depends on their exact bytes, so the worktree must hold the same
+# line endings the index stores.
+*.lut text eol=lf

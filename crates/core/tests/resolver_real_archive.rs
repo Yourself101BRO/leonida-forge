@@ -10,6 +10,7 @@
 //! ```text
 //! $env:LF_TEST_ARCHIVE = '<game>\common.rpf'
 //! $env:LF_TEST_EXECUTABLE = '<game>\game_scarlett_master.exe'
+//! $env:LF_TEST_LUT_ARTIFACT = '<build>\builtin.lutbin.zst'
 //! cargo test -p lforge-core --test resolver_real_archive -- --ignored
 //! ```
 
@@ -133,7 +134,8 @@ fn a_real_archive_matches_the_merged_resolver() {
 
     let types = Types::default();
     let prefix = MountPrefix::EMPTY;
-    let builtin = Builtin::load(None);
+    let artifact = required("LF_TEST_LUT_ARTIFACT");
+    let builtin = Builtin::load_files(Some(&artifact), None);
     assert!(!builtin.is_empty());
 
     // Built-in only.

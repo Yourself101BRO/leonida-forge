@@ -9,8 +9,9 @@
 //! unambiguous resolved name or, when none exists, the stored key at its
 //! namespace width. A matched name that is a safe relative path is shown as
 //! folders; every other row is listed after them in [`UNNAMED`]. Names come
-//! from the LUT files embedded in the application and read beside the
-//! executable, and from the local table `<archive file>.names.txt` next to the
+//! from the built-in name table the distribution installs beside the
+//! executable, from the LUT files read beside the executable, and from the
+//! local table `<archive file>.names.txt` next to the
 //! file on disk. That table holds candidate paths relative to the archive, or
 //! explicit `hash64:HASH<TAB>name` and `key32:HASH<TAB>name` mappings. A row
 //! index is diagnostic metadata and is never a resource identifier; earlier
@@ -101,6 +102,8 @@ struct Names {
     problem: Option<String>,
     /// The built-in LUTs that were found.
     builtin: Vec<builtin::Source>,
+    /// What became of the shared built-in table file.
+    artifact: builtin::ArtifactStatus,
 }
 
 /// The companion files of `B` sub-block 3, opened for an archive that is a
@@ -249,7 +252,15 @@ impl Names {
                 Err(err) => problem = Some(err),
             }
         }
-        if table.entries().is_empty() && builtin.table().entries().is_empty() {
+        // Without a name anywhere, the listing says names are unknown. A
+        // refused table or a refused built-in artifact is still reported, so
+        // the note explains why nothing resolved.
+        let nothing_named = table.entries().is_empty() && builtin.table().entries().is_empty();
+        if nothing_named
+            && problem.is_none()
+            && builtin.artifact().problem().is_none()
+            && builtin.problems().next().is_none()
+        {
             return None;
         }
         // The built-in table is immutable and has millions of entries, so the
@@ -267,6 +278,7 @@ impl Names {
             matches,
             problem,
             builtin: builtin.sources().to_vec(),
+            artifact: builtin.artifact().clone(),
         })
     }
 }
@@ -1223,6 +1235,9 @@ impl Native {
                         source.file,
                         source.problem.as_deref().unwrap_or_default()
                     ));
+                }
+                if let Some(problem) = names.artifact.problem() {
+                    note.push_str(&format!(" {problem}."));
                 }
                 let resolved = &names.matches;
                 let named = resolved

@@ -341,10 +341,7 @@ fn lists_entries_from_the_table_of_contents() {
     assert_eq!(entries[0].type_name, "RPF9 entry, type 0 (rpf)");
     assert_eq!(entries[1].type_name, "RPF9 entry, type 5");
     assert_eq!(entries[1].size, Some(raw.len() as u64));
-    assert_eq!(
-        detail(&entries[1], "Names"),
-        "Unknown: no candidate path or declared name has this entry's hash"
-    );
+    assert_eq!(detail(&entries[1], "Names"), "Unknown");
     assert_eq!(
         detail(&entries[1], "Name hash"),
         format!("0x{:016X}", hash64(b"data"))
@@ -367,7 +364,9 @@ fn lists_entries_from_the_table_of_contents() {
     assert!(note.contains("table of contents"), "{note}");
     assert!(note.contains("5 entries"), "{note}");
     assert!(note.contains("2 of them have malformed fields"), "{note}");
-    assert!(note.contains("entries are named"), "{note}");
+    // No name table is installed beside this test and no candidate file sits
+    // next to the archive, so the note says so instead of inventing names.
+    assert!(note.contains("Original names are unknown"), "{note}");
 
     // Raw entries read and open in the Binary Inspector.
     assert_eq!(files::read(&entries[1].path).unwrap(), raw);

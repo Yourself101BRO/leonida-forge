@@ -89,6 +89,41 @@ checkout at the pinned commit together with that build script and the
 configuration it applies. A checkout is refused unless its HEAD is the pinned
 commit and its tree is clean.
 
+## Built-in name table
+
+RPF9 archives store hashes, not names. The built-in name table is generated
+from the sharded sources under `crates/rage9/data/` and ships as one file,
+`builtin.lutbin.zst`, beside the executables. No executable embeds it: a
+runtime reads the file from its own directory. Without it the built-in table
+is empty; an unusable file is refused whole with a warning and leaves the same
+empty table. Either way the application still runs and any LUT file you put
+beside the executable is read and merged.
+
+For a development build, stage the file beside the executable:
+
+```sh
+cargo run --release -p lforge-rage9 --bin lforge-lutbin -- stage target/debug
+```
+
+The release scripts run the same step beside the release executables.
+`lforge-lutbin` is a development tool and is not packaged. It has three
+subcommands:
+
+- `stage --output <dir>` encodes the checked-in shards and writes
+  `builtin.lutbin.zst` into `<dir>`.
+- `check <artifact>` decodes an artifact, regenerates it from the shards and
+  fails if the bytes differ, so a stale file cannot be packaged.
+- `shard --input <lut> --output <dir>` splits one canonical version 8 table
+  into the sixteen shards `0.lut` to `f.lut` of the directory named by the
+  table's namespace. Each shard holds the records whose canonical key starts
+with its hexadecimal digit, in ascending key order, under the table header.
+
+A shard tree is one directory per algorithm under `crates/rage9/data/`
+(`murmur3-x64-128`, `joaat`, `joaat-case-sensitive`), each with exactly
+sixteen `.lut` files. The build fails on a missing, extra, misplaced or invalid
+shard, and the built-in tests prove that joining the shard records reproduces
+the canonical tables.
+
 ## Testing
 
 `cargo test --workspace` is the regular suite and what CI runs. It needs no game
@@ -96,11 +131,10 @@ installation: every fixture is synthetic, built in memory or in a temporary
 directory.
 
 The CLI tests that inspect and extract archives run the real `lforge` binary.
-The built-in name table (about 1.2 million records) is generated into the binary
-at build time; a command that resolves a name decodes it once per process, and a
-command that does not resolve a name does not read it. That decode, not the test
-logic, is the largest remaining cost in those tests: the CLI suite starts 191
-subprocesses directly, 102 processes decode the table and 89 do not. Keep new
+The tests run without a name table beside the binary, so a name command
+decodes the table only when the test stages one with
+`lforge-lutbin stage`. A command that resolves no name never reads the table.
+Keep new
 cases on the smallest component that can prove the behaviour: argument parsing,
 selector validation and serialisation have unit tests in the crate; a subprocess
 test is for dispatch, exit codes, output and end-to-end wiring.
@@ -124,6 +158,7 @@ Actual-game validation is separate from the regular suite. Those tests carry
 ```sh
 $env:LF_TEST_ARCHIVE = 'X:\path\to\common.rpf'
 $env:LF_TEST_EXECUTABLE = 'X:\path\to\game.exe'
+$env:LF_TEST_LUT_ARTIFACT = 'X:\path\to\builtin.lutbin.zst'
 cargo test -p lforge-core --test resolver_real_archive -- --ignored
 ```
 
@@ -535,10 +570,12 @@ row of one chunk encoding, and `archive extract` produces the bytes.
 
 RPF9 stores a hash of each entry's path, not the path. A name table can add
 candidate names, but a name is display data: it never changes a row's key, a
-payload offset, an authentication result or an extraction destination. Two LUT
-files, `rpf9-hash64.lut` and `rpf9-key32.lut`, are embedded in the binaries and
-always applied; a file with either name beside the executable is merged over
-them. `--name-file` is repeatable and accepts a `.names.txt` table or a Leonida
+payload offset, an authentication result or an extraction destination. The
+built-in name table is `builtin.lutbin.zst` beside the executable; it is
+always applied when it is present and valid. A LUT file with a canonical name
+(`murmur3-x64-128.lut`, `joaat.lut`, `joaat-case-sensitive.lut`) beside the
+executable is merged over it. `--name-file` is repeatable and accepts a
+`.names.txt` table or a Leonida
 Forge LUT; without it, `<archive>.names.txt` next to the archive is used when
 present. The `.names.txt` format is UTF-8, one entry per line: a candidate path,
 or `hash64:HASH<TAB>NAME` and `key32:HASH<TAB>NAME` for a declared key. Candidate
@@ -554,9 +591,9 @@ lforge debug names audit   --research path/to/research/names --json
 ```
 
 A hash match is a candidate, not proof of the original developer filename; 32-bit
-matches are weaker. The LUTs embedded in the binaries are the verified mappings
-published in the research repository; copy a newer file beside the executable to
-refresh them.
+matches are weaker. The built-in name table holds the verified mappings
+published in the research repository; stage a newer table or copy a LUT file
+beside the executable to refresh it.
 
 ## RPF9 archive census
 

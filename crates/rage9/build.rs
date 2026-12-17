@@ -1,12 +1,18 @@
-//! Generates the built-in name table from the canonical LUT files.
+//! Generates the shared built-in name table artifact from the sharded text
+//! sources.
 //!
-//! The LUT text is the source of truth. This script parses it with the same
-//! modules the application uses, checks that the artifact reproduces the
-//! merged table exactly, and writes the result to `OUT_DIR`. It does not
-//! change the LUT files, and the artifact is never committed.
+//! The shards under `data/<algorithm>/` are the source of truth: three logical
+//! tables, sixteen text shards each. This script validates every shard, encodes
+//! one LUTBIN v2 artifact, wraps its exact bytes in the distribution container
+//! and writes the container to `OUT_DIR`. Executables do not embed it; the
+//! release tooling stages the same file beside them. The build fails when a
+//! shard is missing, misplaced or invalid, so a checkout cannot build a table
+//! that differs from the canonical text.
 
 use std::path::PathBuf;
 
+#[path = "src/rpf/names/builtin_artifact.rs"]
+mod builtin_artifact;
 #[allow(dead_code)]
 #[path = "src/rpf/names/builtin_format.rs"]
 mod builtin_format;
@@ -48,7 +54,7 @@ pub mod schema {
 }
 
 /// The sources whose change invalidates the artifact.
-const SOURCES: [&str; 9] = [
+const SOURCES: [&str; 10] = [
     "src/rpf/names/context.rs",
     "src/rpf/names/keys.rs",
     "src/rpf/names/uses.rs",
@@ -56,6 +62,7 @@ const SOURCES: [&str; 9] = [
     "src/rpf/names/table.rs",
     "src/rpf/names/verify.rs",
     "src/rpf/names/lut.rs",
+    "src/rpf/names/builtin_artifact.rs",
     "src/rpf/names/builtin_format.rs",
     "src/schema/hash.rs",
 ];
@@ -68,29 +75,21 @@ fn main() {
     for source in SOURCES {
         println!("cargo:rerun-if-changed={source}");
     }
+    let data = manifest.join("data");
     for class in Class::ALL {
-        println!("cargo:rerun-if-changed=data/{}", class.lut_file());
+        let dir = class.data_dir();
+        println!("cargo:rerun-if-changed=data/{dir}");
+        for index in 0..builtin_artifact::SHARD_COUNT {
+            println!(
+                "cargo:rerun-if-changed=data/{dir}/{}",
+                builtin_artifact::shard_file(index)
+            );
+        }
     }
 
-    let mut parsed = Vec::with_capacity(Class::ALL.len());
-    for class in Class::ALL {
-        let file = class.lut_file();
-        let path = manifest.join("data").join(file);
-        let lut = lut::Lut::read(&path)
-            .unwrap_or_else(|err| panic!("cannot read bundled LUT {}: {err}", path.display()));
-        assert_eq!(
-            lut.namespace(),
-            class,
-            "bundled LUT {} declares the {} namespace",
-            path.display(),
-            lut.namespace().namespace()
-        );
-        parsed.push((class, lut));
-    }
-    let sources: Vec<(Class, &lut::Lut)> =
-        parsed.iter().map(|(class, lut)| (*class, lut)).collect();
-    let bytes = builtin_format::encode(&sources);
-    let path = out.join("builtin.lutbin");
+    let bytes = builtin_artifact::generate(&data)
+        .unwrap_or_else(|err| panic!("the built-in name table cannot be generated: {err}"));
+    let path = out.join(builtin_artifact::FILE_NAME);
     std::fs::write(&path, &bytes)
         .unwrap_or_else(|err| panic!("cannot write {}: {err}", path.display()));
 }

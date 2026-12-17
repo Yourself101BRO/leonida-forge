@@ -82,6 +82,7 @@ wgpu = "30.0"
 windows = "0.62"
 zeroize = "1.9"
 zip = { version = "9.4", default-features = false, features = ["deflate"] }
+zstd = "0.13"
 
 # Name-table parsing and payload transforms are hash-heavy and dominated by
 # arithmetic in an unoptimized build, which makes the CLI's per-process start-up

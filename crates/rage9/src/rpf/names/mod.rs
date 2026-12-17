@@ -18,6 +18,7 @@ use std::io::{self, BufRead};
 use super::metadata::{Entry, Error, Metadata};
 
 pub mod builtin;
+pub(crate) mod builtin_artifact;
 pub mod builtin_format;
 pub mod context;
 pub mod extract;

@@ -8,6 +8,8 @@ cd "$root"
 bin_dir=${BIN_DIR:-$root/target/x86_64-unknown-linux-gnu/release}
 output_dir=${OUTPUT_DIR:-$root/dist}
 cli=$bin_dir/lforge
+artifact=$bin_dir/builtin.lutbin.zst
+stager=$bin_dir/lforge-lutbin
 
 fail() {
     printf 'package: %s\n' "$1" >&2
@@ -17,6 +19,9 @@ fail() {
 [ -f "$cli" ] || fail "missing executable: $cli"
 [ -x "$cli" ] || fail "$cli is not executable"
 file "$cli" | grep -q 'ELF 64-bit' || fail "$cli is not an x64 ELF executable"
+[ -f "$artifact" ] || fail "missing built-in name table artifact: $artifact; run scripts/build-linux-x64.sh, or lforge-lutbin stage --output $bin_dir"
+[ -x "$stager" ] || fail "missing staging tool: $stager"
+"$stager" check "$artifact" || fail "the built-in name table artifact is not valid for the checked-out tables: $artifact"
 
 metadata=$(cargo metadata --locked --format-version 1)
 version=${VERSION:-$(printf '%s' "$metadata" | jq -r '.packages[] | select(.name == "lforge-cli") | .version' | head -n 1)}
@@ -80,6 +85,7 @@ stage=$output_dir/$name
 rm -rf -- "$stage"
 mkdir -p -- "$stage"
 install -m 0755 "$cli" "$stage/lforge"
+install -m 0644 "$artifact" "$stage/builtin.lutbin.zst"
 install -m 0644 "$root/LICENSE.md" "$stage/LICENSE.md"
 install -m 0644 "$root/packaging/linux-README.md" "$stage/README.md"
 printf '%s\n' "$notices" >"$stage/THIRD-PARTY-NOTICES.md"
@@ -93,3 +99,4 @@ printf '%s  %s\n' "$hash" "$name.tar.gz" >"$tarball.sha256"
 printf 'Created %s\n' "$tarball"
 printf 'Created %s\n' "$tarball.sha256"
 printf 'SHA-256: %s\n' "$hash"
+printf 'Name table: %s (%s bytes)\n' "$(sha256sum "$artifact" | cut -d' ' -f1)" "$(stat -c %s "$artifact")"

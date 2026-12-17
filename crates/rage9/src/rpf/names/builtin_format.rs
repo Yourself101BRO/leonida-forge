@@ -1,11 +1,12 @@
 //! The generated built-in name table.
 //!
-//! The three canonical LUT files are parsed and validated at build time and
-//! written to one binary artifact in `OUT_DIR`. The runtime reads the artifact
-//! instead of parsing 73 MB of text on first use. The canonical LUT text stays
-//! the source of truth: the generator reads it with the same parser the runtime
-//! uses for local LUTs, and the build fails if the artifact would not reproduce
-//! the merged table exactly.
+//! The three canonical tables are tracked as text shards under `data/`. The
+//! build script joins and validates them with the same parser the runtime uses
+//! for local LUTs, writes this format as one byte sequence and wraps it in the
+//! distribution container (see [`super::builtin_artifact`]). The runtime reads
+//! the decoded payload instead of parsing the text on first use. The shards
+//! stay the source of truth: the build fails when they do not reproduce the
+//! merged table exactly.
 //!
 //! This module is compiled into the application and into `build.rs`, so the
 //! writer and the reader cannot disagree about the layout.
@@ -23,8 +24,8 @@
 //!
 //! The header keeps two reserved 32-bit fields. They MUST be zero.
 //!
-//! At the end of a build the payload hash is written. It is checked by tests
-//! and in debug builds; structural bounds are always checked.
+//! At the end of a build the payload hash is written. The reader always checks
+//! it; structural bounds are checked as well.
 //!
 //! # Sources
 //!
@@ -38,7 +39,7 @@
 //! application carries.
 //!
 //! A record the merge would not have added is marked [`OMITTED`] and kept for
-//! the audit only. The embedded files contain no such record; the mark makes
+//! the audit only. The canonical tables contain no such record; the mark makes
 //! the artifact exact even if a future input does.
 //!
 //! # Records
@@ -413,6 +414,14 @@ pub(crate) fn encode(sources: &[(Class, &Lut)]) -> Vec<u8> {
     bytes
 }
 
+/// Checks the whole artifact without keeping anything from it: the header, the
+/// sections, every record and the name pool. A caller that has to own the
+/// bytes for a borrowed decode validates them first, so a damaged artifact is
+/// refused before anything is allocated for it.
+pub(crate) fn validate(data: &[u8]) -> Result<(), FormatError> {
+    View::parse(data)?.pool().map(|_| ())
+}
+
 /// Reads the merged table out of `data`.
 pub(crate) fn decode_table(data: &'static [u8]) -> Result<Decoded, FormatError> {
     let view = View::parse(data)?;
@@ -456,7 +465,7 @@ pub(crate) fn decode_table(data: &'static [u8]) -> Result<Decoded, FormatError> 
 }
 
 /// Rebuilds one parsed LUT, for the `debug names audit` command.
-pub(crate) fn decode_source(data: &'static [u8], file_index: usize) -> Result<Lut, FormatError> {
+pub(crate) fn decode_source(data: &[u8], file_index: usize) -> Result<Lut, FormatError> {
     let view = View::parse(data)?;
     let pool = view.pool()?;
     let source = view
@@ -568,6 +577,9 @@ impl<'a> View<'a> {
                 "the artifact states {file_len} bytes but is {} bytes",
                 data.len()
             )));
+        }
+        if payload_hash(data) != Some(hash_bytes(&data[HEADER_LEN..])) {
+            return Err(bad("the payload digest does not match the header"));
         }
         let expected_sources = HEADER_LEN;
         let expected_records = expected_sources

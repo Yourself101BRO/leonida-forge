@@ -9,12 +9,21 @@ The desktop application remains Windows-only; this archive contains the CLI.
 ## Contents
 
 - `lforge`: command-line interface.
+- `builtin.lutbin.zst`: the built-in name table. Keep it beside `lforge`.
 - `LICENSE.md`: GNU General Public License v3.0 or later.
 - `THIRD-PARTY-NOTICES.md`: bundled components and their licenses.
 
 The package contains no game files, no research data and no installer. Every
 archive command reads its input; the CLI never writes to an archive. Only the
 commands with an `--output` argument write a file, and only to the path given.
+
+The name table is a separate file, not part of the executable. `lforge` reads
+it from its own directory. Without it the CLI still runs, but the built-in
+table is empty, so a name resolves only from a local table you supply. A file
+that is not a valid name table is refused whole with a warning, and the table
+is empty as well. A LUT file with the same base name beside `lforge`
+(`murmur3-x64-128.lut`, `joaat.lut`, `joaat-case-sensitive.lut`) is read too and
+merged after the built-in records.
 
 ## Start
 

@@ -61,3 +61,15 @@ if ($RequireDecoder -and $decoderImports.Count -eq 0) {
 if (-not $RequireDecoder -and $decoderImports.Count -gt 0) {
     Write-Host ("decoder: " + ($decoderImports -join ', '))
 }
+
+# The built-in name table is a shared file beside the executables, never part
+# of them. The staging tool encodes the checked-in shards into it.
+cargo build --release --locked --target x86_64-pc-windows-msvc -p lforge-rage9 --bin lforge-lutbin
+if ($LASTEXITCODE -ne 0) {
+    throw 'staging tool build failed'
+}
+$binDir = Join-Path $root 'target\x86_64-pc-windows-msvc\release'
+& (Join-Path $binDir 'lforge-lutbin.exe') stage --output $binDir
+if ($LASTEXITCODE -ne 0) {
+    throw 'the built-in name table could not be staged'
+}

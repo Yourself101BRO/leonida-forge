@@ -142,6 +142,16 @@ impl Class {
         }
     }
 
+    /// The directory that holds this namespace's sharded table source. The
+    /// name is the algorithm without the file extension.
+    pub const fn data_dir(self) -> &'static str {
+        match self {
+            Class::Hash64 => "murmur3-x64-128",
+            Class::Key32 => "joaat",
+            Class::Metadata32 => "joaat-case-sensitive",
+        }
+    }
+
     /// Every namespace, in report order.
     pub const ALL: [Class; 3] = [Class::Hash64, Class::Key32, Class::Metadata32];
 

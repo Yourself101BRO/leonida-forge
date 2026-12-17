@@ -24,6 +24,10 @@ sha2.workspace = true
 tempfile.workspace = true
 toml.workspace = true
 zeroize.workspace = true
+zstd.workspace = true
+
+[build-dependencies]
+zstd.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

@@ -35,6 +35,19 @@ if (-not $Version) {
 $desktop = Join-Path $BinDir 'leonida-forge.exe'
 $cli = Join-Path $BinDir 'lforge.exe'
 $viewer = Join-Path $BinDir 'leonida-forge-world-viewer.exe'
+$artifact = Join-Path $BinDir 'builtin.lutbin.zst'
+$stager = Join-Path $BinDir 'lforge-lutbin.exe'
+
+if (-not (Test-Path -LiteralPath $artifact -PathType Leaf)) {
+    throw "missing built-in name table artifact: $artifact; run scripts/build-windows-x64.ps1, or lforge-lutbin stage --output $BinDir"
+}
+if (-not (Test-Path -LiteralPath $stager -PathType Leaf)) {
+    throw "missing staging tool: $stager; build it with cargo build --release --locked --target x86_64-pc-windows-msvc -p lforge-rage9 --bin lforge-lutbin"
+}
+& $stager check $artifact
+if ($LASTEXITCODE -ne 0) {
+    throw "the built-in name table artifact is not valid for the checked-out tables: $artifact"
+}
 
 # The pinned decoder source the package notices name. An official package ships
 # only libraries a build recorded from this commit. Corresponding source is
@@ -115,6 +128,19 @@ if ($viewerPe.Subsystem -ne 2) {
     throw 'leonida-forge-world-viewer.exe does not use the Windows GUI subsystem'
 }
 
+# The name table is a separate file; an executable must not carry its bytes.
+$container = [IO.File]::ReadAllBytes($artifact)
+if ($container.Length -lt 72) {
+    throw "$artifact is too small to be a built-in name table"
+}
+$marker = [Text.Encoding]::GetEncoding(28591).GetString($container, 40, 32)
+foreach ($image in @($desktop, $cli, $viewer)) {
+    $body = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($image))
+    if ($body.IndexOf($marker, [StringComparison]::Ordinal) -ge 0) {
+        throw "$image embeds the built-in name table artifact"
+    }
+}
+
 $help = & $cli --help 2>&1
 if ($LASTEXITCODE -ne 0) {
     throw 'lforge.exe --help failed'
@@ -136,7 +162,7 @@ if (Test-Path -LiteralPath $stage) {
     Remove-Item -LiteralPath $stage -Recurse -Force
 }
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
-Copy-Item -LiteralPath $desktop, $cli, $viewer, (Join-Path $root 'LICENSE.md') -Destination $stage
+Copy-Item -LiteralPath $desktop, $cli, $viewer, $artifact, (Join-Path $root 'LICENSE.md') -Destination $stage
 Copy-Item -LiteralPath (Join-Path $root 'packaging\README.md') -Destination (Join-Path $stage 'README.md')
 
 # The decoder libraries ship beside the executables when a staged build exists.
@@ -324,3 +350,5 @@ $checksum = "$zip.sha256"
 Write-Host "Created $zip"
 Write-Host "Created $checksum"
 Write-Host "SHA-256: $hash"
+$artifactHash = (Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash.ToLowerInvariant()
+Write-Host "Name table: $artifactHash ($($container.Length) bytes)"

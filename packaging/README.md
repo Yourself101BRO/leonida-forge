@@ -13,12 +13,21 @@ target.
 - `avcodec-63.dll`, `avfilter-12.dll`, `avutil-61.dll`: Bink video and audio
   decoder libraries the desktop app uses for BK2 playback. Their source is
   unmodified upstream Librempeg; see **Corresponding source**.
+- `builtin.lutbin.zst`: the built-in name table. Keep it beside the executables.
 - `LICENSE.md`: GNU General Public License v3.0 or later.
 - `THIRD-PARTY-NOTICES.md`: bundled components and their licenses.
 
 The package contains no game files, no research data and no installer. The
 desktop app writes settings under `%APPDATA%\Leonida Forge`. It opens game
 files read-only.
+
+The name table is a separate file, not part of the executables. Each
+executable reads it from its own directory. Without it the applications still
+run, but the built-in table is empty, so a name resolves only from a local
+table you supply. A file that is not a valid name table is refused whole with
+a warning, and the table is empty as well. A LUT file with the same base name
+beside the executables (`murmur3-x64-128.lut`, `joaat.lut`,
+`joaat-case-sensitive.lut`) is read too and merged after the built-in records.
 
 ## Start
 
@@ -99,9 +108,9 @@ installation.
 
 - Encrypted RPF9 table-of-contents metadata needs a compatible local
   executable. Without one, the archive cannot be listed.
-- Native entries are labelled by a verified unambiguous name when the embedded
-  LUTs, a `rpf9-hash64.lut` or `rpf9-key32.lut` beside the executable, or a local
-  `<archive>.names.txt` table supplies one, otherwise by the stored key in
+- Native entries are labelled by a verified unambiguous name when the built-in
+  name table, a LUT file beside the executables, or a local `<archive>.names.txt`
+  table supplies one, otherwise by the stored key in
   canonical hexadecimal form. A verified relative path is shown as folders; rows
   without one are grouped last in `Unnamed Entries`. Row numbers remain the entry
   paths. Only `rpf` to type 0 is a confirmed extension. Types 11, 14 and 255
