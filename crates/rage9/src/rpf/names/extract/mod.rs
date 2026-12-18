@@ -29,6 +29,7 @@
 //! [`Origin::Text`] covers both and the distinction is not preserved.
 
 use std::collections::HashSet;
+use std::sync::OnceLock;
 
 use crate::rpf::names::NameContext;
 use std::sync::atomic::AtomicBool;
@@ -345,6 +346,8 @@ pub struct Scanner {
     overflow: bool,
     /// A character cut off by the end of the last chunk.
     tail: Vec<u8>,
+    /// The UTF-16 name-character policy for the BMP, built once per process.
+    bmp_names: &'static [u64; 1024],
     /// Texts already reported, so a repeat is not reported again. The window is
     /// emptied when it reaches `Limits::dedupe_window`: a repeat after that is
     /// reported a second time and merged by the store, never lost.
@@ -357,14 +360,21 @@ pub struct Scanner {
 
 impl Scanner {
     pub fn new(kind: Kind, limits: Limits) -> Self {
+        let narrow = !matches!(kind, Kind::Text(Encoding::Utf16Le | Encoding::Utf16Be));
+        let bmp_names = if narrow {
+            &EMPTY_BMP_TABLE
+        } else {
+            bmp_name_table()
+        };
         Self {
             kind,
             limits,
-            narrow: !matches!(kind, Kind::Text(Encoding::Utf16Le | Encoding::Utf16Be)),
+            narrow,
             carry: Vec::new(),
             run_bytes: 0,
             overflow: false,
             tail: Vec::new(),
+            bmp_names,
             seen: HashSet::new(),
             out: Vec::new(),
             oversize: 0,
@@ -426,44 +436,42 @@ impl Scanner {
     /// Scans one buffer and returns how many bytes it consumed. The rest start
     /// a character that the next buffer completes.
     fn scan(&mut self, buf: &[u8]) -> usize {
+        if self.narrow {
+            self.scan_narrow(buf)
+        } else {
+            match self.kind {
+                Kind::Text(Encoding::Utf16Le) => self.scan_wide::<false>(buf),
+                Kind::Text(Encoding::Utf16Be) => self.scan_wide::<true>(buf),
+                _ => self.scan_narrow(buf),
+            }
+        }
+    }
+
+    fn scan_narrow(&mut self, buf: &[u8]) -> usize {
         let mut pos = 0usize;
         // Where the run in progress starts inside `buf`. A run carried from an
         // earlier buffer resumes at the start of it.
         let mut start = 0usize;
         while pos < buf.len() {
-            match self.step(buf, pos) {
-                Step::Name { width, character } => {
-                    if self.narrow {
-                        if self.run_bytes == 0 {
-                            start = pos;
-                        }
-                        self.run_bytes += width;
-                        if self.run_bytes > self.limits.max_run_bytes && !self.overflow {
-                            // The run can no longer be held: its bytes are
-                            // released and it is counted once as oversize
-                            // rather than treated as a candidate or a
-                            // rejection.
-                            self.overflow = true;
-                            self.oversize += 1;
-                        }
-                    } else {
-                        self.run_bytes += width;
-                        if !self.overflow {
-                            let mut encoded = [0u8; 4];
-                            self.carry
-                                .extend_from_slice(character.encode_utf8(&mut encoded).as_bytes());
-                            if self.carry.len() > self.limits.max_run_bytes {
-                                self.overflow = true;
-                                self.oversize += 1;
-                                self.carry.clear();
-                            }
-                        }
+            match step_utf8(buf, pos) {
+                Step::Name(width) => {
+                    if self.run_bytes == 0 {
+                        start = pos;
+                    }
+                    self.run_bytes += width;
+                    if self.run_bytes > self.limits.max_run_bytes && !self.overflow {
+                        // The run can no longer be held: its bytes are
+                        // released and it is counted once as oversize
+                        // rather than treated as a candidate or a
+                        // rejection.
+                        self.overflow = true;
+                        self.oversize += 1;
                     }
                     pos += width;
                 }
                 Step::Break(width) => {
                     if self.run_bytes > 0 {
-                        self.end_run(buf, start, pos);
+                        self.end_narrow_run(buf, start, pos);
                     }
                     pos += width;
                 }
@@ -472,30 +480,118 @@ impl Scanner {
         }
         // The buffer ends inside a run: keep the bytes for the next one. A
         // character cut off at the end leaves the run open the same way.
-        if self.run_bytes > 0 && !self.overflow && self.narrow {
+        if self.run_bytes > 0 && !self.overflow {
             self.carry.extend_from_slice(&buf[start..pos]);
+        }
+        pos
+    }
+
+    fn scan_wide<const BIG_ENDIAN: bool>(&mut self, buf: &[u8]) -> usize {
+        let max_run = self.limits.max_run_bytes;
+        let len = buf.len();
+        let mut pos = 0usize;
+        let bmp_names = self.bmp_names;
+        while pos + 1 < len {
+            let unit = read_unit::<BIG_ENDIAN>(buf, pos);
+            if unit < 0x80 {
+                if NAME_ASCII[usize::from(unit as u8)] {
+                    self.run_bytes += 2;
+                    if !self.overflow {
+                        self.carry.push(unit as u8);
+                        if self.carry.len() > max_run {
+                            self.overflow = true;
+                            self.oversize += 1;
+                            self.carry.clear();
+                        }
+                    }
+                } else if self.run_bytes > 0 {
+                    self.finish_wide_run();
+                }
+                pos += 2;
+                continue;
+            }
+            if (0xD800..0xDC00).contains(&unit) {
+                if pos + 3 >= len {
+                    break;
+                }
+                let low = read_unit::<BIG_ENDIAN>(buf, pos + 2);
+                if !(0xDC00..0xE000).contains(&low) {
+                    if self.run_bytes > 0 {
+                        self.finish_wide_run();
+                    }
+                    pos += 2;
+                    continue;
+                }
+                let scalar =
+                    0x1_0000 + ((u32::from(unit) - 0xD800) << 10) + (u32::from(low) - 0xDC00);
+                match char::from_u32(scalar) {
+                    Some(character) if is_name_char(character) => {
+                        self.run_bytes += 4;
+                        if !self.overflow {
+                            let mut encoded = [0u8; 4];
+                            self.carry
+                                .extend_from_slice(character.encode_utf8(&mut encoded).as_bytes());
+                            if self.carry.len() > max_run {
+                                self.overflow = true;
+                                self.oversize += 1;
+                                self.carry.clear();
+                            }
+                        }
+                    }
+                    _ => {
+                        if self.run_bytes > 0 {
+                            self.finish_wide_run();
+                        }
+                    }
+                }
+                pos += 4;
+                continue;
+            }
+            let is_name = bmp_names[usize::from(unit >> 6)] & (1u64 << (unit & 63)) != 0;
+            if is_name {
+                let character =
+                    char::from_u32(u32::from(unit)).expect("BMP name table excludes surrogates");
+                self.run_bytes += 2;
+                if !self.overflow {
+                    let mut encoded = [0u8; 4];
+                    self.carry
+                        .extend_from_slice(character.encode_utf8(&mut encoded).as_bytes());
+                    if self.carry.len() > max_run {
+                        self.overflow = true;
+                        self.oversize += 1;
+                        self.carry.clear();
+                    }
+                }
+            } else if self.run_bytes > 0 {
+                self.finish_wide_run();
+            }
+            pos += 2;
         }
         pos
     }
 
     /// Closes the run that ends at `end`, whose bytes are `buf[start..end]` or
     /// the carry followed by those bytes.
-    fn end_run(&mut self, buf: &[u8], start: usize, end: usize) {
-        match (self.narrow, self.carry.is_empty()) {
-            (true, true) => self.close(&buf[start..end]),
-            (true, false) => {
-                let mut joined = std::mem::take(&mut self.carry);
-                joined.extend_from_slice(&buf[start..end]);
-                self.close(&joined);
-                joined.clear();
-                self.carry = joined;
-            }
-            (false, _) => {
-                let carry = std::mem::take(&mut self.carry);
-                self.close(&carry);
-                self.carry = carry;
-            }
+    #[inline]
+    fn end_narrow_run(&mut self, buf: &[u8], start: usize, end: usize) {
+        if self.carry.is_empty() {
+            self.close(&buf[start..end]);
+        } else {
+            let mut joined = std::mem::take(&mut self.carry);
+            joined.extend_from_slice(&buf[start..end]);
+            self.close(&joined);
+            joined.clear();
+            self.carry = joined;
         }
+        self.carry.clear();
+        self.run_bytes = 0;
+        self.overflow = false;
+    }
+
+    fn finish_wide_run(&mut self) {
+        let carry = std::mem::take(&mut self.carry);
+        self.close(&carry);
+        self.carry = carry;
         self.carry.clear();
         self.run_bytes = 0;
         self.overflow = false;
@@ -540,24 +636,6 @@ impl Scanner {
             context: None,
         });
     }
-
-    fn step(&self, buf: &[u8], pos: usize) -> Step {
-        match self.kind {
-            Kind::Text(Encoding::Utf16Le) => step_utf16(buf, pos, false),
-            Kind::Text(Encoding::Utf16Be) => step_utf16(buf, pos, true),
-            _ => step_utf8(buf, pos),
-        }
-    }
-}
-
-/// What the character at an offset does to the run being assembled.
-enum Step {
-    /// A name character, this many bytes wide.
-    Name { width: usize, character: char },
-    /// Anything else, this many bytes wide.
-    Break(usize),
-    /// The buffer ends inside the character.
-    Incomplete,
 }
 
 const fn ascii_name_table() -> [bool; 128] {
@@ -600,14 +678,34 @@ const fn ascii_name_table() -> [bool; 128] {
 /// the same code point. A control byte is never one.
 const NAME_ASCII: [bool; 128] = ascii_name_table();
 
+static EMPTY_BMP_TABLE: [u64; 1024] = [0; 1024];
+
+fn bmp_name_table() -> &'static [u64; 1024] {
+    static TABLE: OnceLock<[u64; 1024]> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut table = [0u64; 1024];
+        for unit in 0..=0xFFFFu32 {
+            if let Some(character) = char::from_u32(unit)
+                && is_name_char(character)
+            {
+                table[(unit >> 6) as usize] |= 1u64 << (unit & 63);
+            }
+        }
+        table
+    })
+}
+
+enum Step {
+    Name(usize),
+    Break(usize),
+    Incomplete,
+}
+
 fn step_utf8(buf: &[u8], pos: usize) -> Step {
     let first = buf[pos];
     if first < 0x80 {
         return if NAME_ASCII[usize::from(first)] {
-            Step::Name {
-                width: 1,
-                character: char::from(first),
-            }
+            Step::Name(1)
         } else {
             Step::Break(1)
         };
@@ -615,7 +713,7 @@ fn step_utf8(buf: &[u8], pos: usize) -> Step {
     match decode_char(&buf[pos..]) {
         Some((character, width)) => {
             if is_name_char(character) {
-                Step::Name { width, character }
+                Step::Name(width)
             } else {
                 Step::Break(width)
             }
@@ -632,50 +730,10 @@ fn step_utf8(buf: &[u8], pos: usize) -> Step {
     }
 }
 
-fn step_utf16(buf: &[u8], pos: usize, big_endian: bool) -> Step {
-    if pos + 1 >= buf.len() {
-        return Step::Incomplete;
-    }
-    let unit = read_unit(buf, pos, big_endian);
-    if (0xD800..0xDC00).contains(&unit) {
-        if pos + 3 >= buf.len() {
-            return Step::Incomplete;
-        }
-        let low = read_unit(buf, pos + 2, big_endian);
-        if !(0xDC00..0xE000).contains(&low) {
-            return Step::Break(2);
-        }
-        let scalar = 0x1_0000 + ((u32::from(unit) - 0xD800) << 10) + (u32::from(low) - 0xDC00);
-        return match char::from_u32(scalar) {
-            Some(character) if is_name_char(character) => Step::Name {
-                width: 4,
-                character,
-            },
-            _ => Step::Break(4),
-        };
-    }
-    if unit < 0x80 {
-        return if NAME_ASCII[usize::from(unit as u8)] {
-            Step::Name {
-                width: 2,
-                character: char::from(unit as u8),
-            }
-        } else {
-            Step::Break(2)
-        };
-    }
-    match char::from_u32(u32::from(unit)) {
-        Some(character) if is_name_char(character) => Step::Name {
-            width: 2,
-            character,
-        },
-        _ => Step::Break(2),
-    }
-}
-
-fn read_unit(buf: &[u8], pos: usize, big_endian: bool) -> u16 {
+#[inline]
+fn read_unit<const BIG_ENDIAN: bool>(buf: &[u8], pos: usize) -> u16 {
     let pair = [buf[pos], buf[pos + 1]];
-    if big_endian {
+    if BIG_ENDIAN {
         u16::from_be_bytes(pair)
     } else {
         u16::from_le_bytes(pair)
