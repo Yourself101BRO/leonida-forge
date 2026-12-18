@@ -377,3 +377,121 @@ fn utf8_non_ascii_text_is_kept_when_it_looks_like_a_path() {
     let extracted = extract(Kind::Text(Encoding::Utf8), document, limits());
     assert!(has(&extracted, "prop_café.rpf"));
 }
+
+fn scan_chunks(kind: Kind, bytes: &[u8], chunk: usize) -> (Vec<String>, u64, u64, u64) {
+    let mut scanner = Scanner::new(kind, limits());
+    let mut texts = Vec::new();
+    for part in bytes.chunks(chunk) {
+        scanner.push(part);
+        texts.extend(scanner.drain().into_iter().map(|candidate| candidate.text));
+    }
+    scanner.finish();
+    texts.extend(scanner.drain().into_iter().map(|candidate| candidate.text));
+    (
+        texts,
+        scanner.oversize(),
+        scanner.rejected(),
+        scanner.excluded_short(),
+    )
+}
+
+#[test]
+fn utf16_bmp_name_table_matches_the_character_policy() {
+    let table = bmp_name_table();
+    for unit in 0..=0xFFFFu32 {
+        let expected = char::from_u32(unit).is_some_and(is_name_char);
+        let actual = table[(unit >> 6) as usize] & (1u64 << (unit & 63)) != 0;
+        assert_eq!(actual, expected, "U+{unit:04X}");
+    }
+}
+
+#[test]
+fn utf16_non_ascii_surrogates_and_odd_tails_are_chunk_invariant() {
+    let text = "levels/wide/café_日本語.rpf";
+    let supplementary = "levels/𐐀/a.rpf";
+    for (encoding, big_endian) in [(Encoding::Utf16Le, false), (Encoding::Utf16Be, true)] {
+        let mut units: Vec<u16> = text.encode_utf16().collect();
+        units.push(0);
+        units.extend(supplementary.encode_utf16());
+        units.push(0);
+        units.extend([0xD800, 0x0041, 0xDC00]);
+        units.push(0);
+        units.extend("levels/after_surrogates.rpf".encode_utf16());
+        units.push(0);
+        let mut bytes = Vec::with_capacity(units.len() * 2 + 1);
+        for unit in units {
+            bytes.extend_from_slice(&if big_endian {
+                unit.to_be_bytes()
+            } else {
+                unit.to_le_bytes()
+            });
+        }
+        bytes.push(0xFF);
+        let kind = Kind::Text(encoding);
+        let expected = scan_chunks(kind, &bytes, bytes.len());
+        assert!(
+            expected.0.iter().any(|candidate| candidate == text),
+            "{encoding:?}: {expected:?}"
+        );
+        assert!(
+            expected
+                .0
+                .iter()
+                .any(|candidate| candidate == supplementary),
+            "{encoding:?}: {expected:?}"
+        );
+        assert!(
+            expected
+                .0
+                .iter()
+                .any(|candidate| candidate == "levels/after_surrogates.rpf"),
+            "{encoding:?}: {expected:?}"
+        );
+        for chunk in [1, 2, 3, 5, 7, bytes.len() - 1] {
+            assert_eq!(scan_chunks(kind, &bytes, chunk), expected, "chunk {chunk}");
+        }
+    }
+}
+
+#[test]
+fn narrow_non_ascii_and_invalid_bytes_are_chunk_invariant() {
+    let bytes =
+        b"levels/caf\xc3\xa9/a.rpf\x00bad\xff\x01levels/b.rpf\x00\xf0\x9f\x98\x80levels/c.rpf\x00";
+    let expected = scan_chunks(Kind::Binary, bytes, bytes.len());
+    assert!(
+        expected
+            .0
+            .iter()
+            .any(|candidate| candidate == "levels/café/a.rpf"),
+        "{expected:?}"
+    );
+    assert!(
+        expected
+            .0
+            .iter()
+            .any(|candidate| candidate == "levels/b.rpf"),
+        "{expected:?}"
+    );
+    for chunk in [1, 2, 3, 4, 5, 7, bytes.len() - 1] {
+        assert_eq!(
+            scan_chunks(Kind::Binary, bytes, chunk),
+            expected,
+            "chunk {chunk}"
+        );
+    }
+}
+
+#[test]
+fn utf16_decoded_run_over_the_memory_bound_is_counted_once() {
+    let bytes: Vec<u8> = "levels/café/日本語.rpf"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let mut limits = limits();
+    limits.max_run_bytes = 8;
+    let mut scanner = Scanner::new(Kind::Text(Encoding::Utf16Le), limits);
+    scanner.push(&bytes);
+    scanner.finish();
+    assert!(scanner.drain().is_empty());
+    assert_eq!(scanner.oversize(), 1);
+}
