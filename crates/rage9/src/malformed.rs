@@ -71,6 +71,10 @@ struct Site {
 /// end of the parser without an issue; it must for the unmutated seed, so a
 /// fixture change cannot quietly make the sweep shallow.
 pub(crate) fn sweep(name: &str, seed: &[u8], mut parse: impl FnMut(&[u8]) -> bool) {
+    assert!(
+        !seed.is_empty(),
+        "{name}: the seed is empty, so nothing is mutated"
+    );
     assert!(parse(seed), "{name}: the seed does not parse cleanly");
     install_hook();
     let mut sites: BTreeMap<String, Site> = BTreeMap::new();
@@ -116,7 +120,9 @@ pub(crate) fn sweep(name: &str, seed: &[u8], mut parse: impl FnMut(&[u8]) -> boo
 
 fn offsets(len: usize) -> impl Iterator<Item = usize> + Clone {
     let dense = len.min(DENSE);
-    let stride = ((len - dense) / SPARSE) | 1;
+    // Rounded up so the sparse offsets stay within SPARSE; making the stride
+    // odd only lengthens it.
+    let stride = (len - dense).div_ceil(SPARSE) | 1;
     (0..dense).chain((dense..len).step_by(stride))
 }
 
@@ -150,7 +156,9 @@ fn mutations(len: usize) -> impl Iterator<Item = Mutation> {
                 .into_iter()
                 .map(move |value| Mutation::Word64 { at, value })
         });
-    let seeded = (0..SEEDED_ROUNDS).map(|round| Mutation::Seeded { round });
+    // A seeded edit picks a byte of the seed, so an empty seed has none.
+    let rounds = if len == 0 { 0 } else { SEEDED_ROUNDS };
+    let seeded = (0..rounds).map(|round| Mutation::Seeded { round });
     prefixes
         .chain(bytes)
         .chain(words32)
@@ -211,12 +219,61 @@ fn a_long_seed_is_dense_at_the_start_and_reaches_every_alignment_after() {
     let all: Vec<usize> = offsets(len).collect();
     assert_eq!(all[..DENSE], (0..DENSE).collect::<Vec<_>>()[..]);
     let sparse = &all[DENSE..];
-    assert!(sparse.len() <= SPARSE + 1);
+    assert!(sparse.len() <= SPARSE);
     assert!(sparse.windows(2).all(|pair| pair[1] - pair[0] == 65));
     for alignment in 0..8 {
         assert!(sparse.iter().any(|at| at % 8 == alignment));
     }
-    assert!(offsets(DENSE + SPARSE - 1).eq(0..DENSE + SPARSE - 1));
+    assert!(offsets(DENSE + SPARSE).eq(0..DENSE + SPARSE));
+}
+
+#[test]
+fn the_sparse_offsets_never_exceed_their_limit() {
+    // 1,023 bytes past the dense region once gave a stride of 1 and mutated
+    // every one of them.
+    assert!(offsets(DENSE + 2 * SPARSE - 1).skip(DENSE).count() <= SPARSE);
+    for len in 0..=DENSE + 8 * SPARSE + 7 {
+        let all: Vec<usize> = offsets(len).collect();
+        let dense = len.min(DENSE);
+        assert!(all[..dense].iter().copied().eq(0..dense), "{len}");
+        assert!(
+            all.len() - dense <= SPARSE,
+            "{len}: {} sparse",
+            all.len() - dense
+        );
+        assert!(all.windows(2).all(|pair| pair[0] < pair[1]), "{len}");
+        assert!(all.last().is_none_or(|&at| at < len), "{len}");
+        if len <= DENSE + SPARSE {
+            assert_eq!(
+                all.len(),
+                len,
+                "{len}: short seeds are swept at every offset"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_empty_seed_has_no_mutations() {
+    assert_eq!(mutations(0).count(), 0);
+}
+
+#[test]
+#[should_panic(expected = "the seed is empty")]
+fn an_empty_seed_is_refused() {
+    sweep("self-check", &[], |_| true);
+}
+
+#[test]
+fn a_one_byte_seed_runs_every_class() {
+    let mut calls = 0;
+    sweep("self-check", &[0x42], |bytes| {
+        calls += 1;
+        bytes.len() <= 1
+    });
+    // The seed, the empty prefix, three overwrites, and seeded rounds that
+    // changed the byte or truncated it.
+    assert!(calls > 1 + 1 + 3, "{calls}");
 }
 
 #[test]
